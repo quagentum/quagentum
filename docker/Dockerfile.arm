@@ -1,0 +1,16 @@
+# x86 과 ARM64 가 같은 해시·같은 검증 결과를 내는지 보려는 교차 빌드 + 에뮬레이터 환경 .
+# x86 실행 라이브러리도 넣어 한 컨테이너에서 x86 노드(그대로)와 ARM 노드(qemu)를 같이 띄운다(tests/arm_sync_test.py).
+# ARM 장비 없이 x86 빌드 서버에서: aarch64 교차 컴파일러로 빌드하고 qemu-user 로 실행한다(binfmt 등록 없이 직접 부른다).
+FROM ubuntu:24.04
+RUN sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources \
+ && printf 'Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports\nSuites: noble noble-updates noble-security\nComponents: main universe\nArchitectures: arm64\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' > /etc/apt/sources.list.d/ports.sources \
+ && dpkg --add-architecture arm64 && apt-get update && apt-get install -y --no-install-recommends \
+    build-essential cmake ninja-build pkgconf python3 ccache git ca-certificates file \
+    g++-aarch64-linux-gnu gcc-aarch64-linux-gnu qemu-user \
+    libevent-dev:arm64 libboost-dev libsqlite3-dev:arm64 \
+    libevent-core-2.1-7t64 libevent-extra-2.1-7t64 libevent-pthreads-2.1-7t64 libsqlite3-0 \
+    libc6:arm64 libstdc++6:arm64 libevent-core-2.1-7t64:arm64 libevent-extra-2.1-7t64:arm64 libevent-pthreads-2.1-7t64:arm64 libsqlite3-0:arm64 \
+ && apt-get clean && find /var/lib/apt/lists -type f -delete
+COPY aarch64.cmake /opt/aarch64.cmake
+ENV CCACHE_DIR=/ccache CCACHE_MAXSIZE=2G QEMU_LD_PREFIX=/usr/aarch64-linux-gnu
+WORKDIR /work

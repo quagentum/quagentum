@@ -1,0 +1,7 @@
+# electrs 연동 시험 실행 환경 — 노드(우분투 24.04 빌드, 더 새 glibc 에서 돈다)·electrs(trixie 빌드)·파이썬 시험을 한 컨테이너에서.
+# 빌드 환경(Dockerfile.electrs)과 나눈 이유: 시험에는 컴파일러·cargo 가 필요 없고, 실행 이미지는 작을수록 공격면이 작다.
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends python3 libevent-2.1-7t64 libevent-core-2.1-7t64 libevent-extra-2.1-7t64 \
+      libevent-pthreads-2.1-7t64 libsqlite3-0 librocksdb9.10 && rm -rf /var/lib/apt/lists/* \
+ && useradd -u 10777 -M -d /tmp lab
+USER 10777

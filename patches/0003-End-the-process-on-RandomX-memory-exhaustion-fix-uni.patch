@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Tue, 15 Dec 2026 12:04:53 +0000
+Subject: [PATCH 03/46] End the process on RandomX memory exhaustion, fix unit
+ tests
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/pow.cpp            |  1 +
+ src/rxpow.cpp          | 16 ++++++++++++----
+ src/test/lab_tests.cpp | 10 +++++-----
+ 3 files changed, 18 insertions(+), 9 deletions(-)
+
+diff --git a/src/pow.cpp b/src/pow.cpp
+index b085b25..fba5f89 100644
+--- a/src/pow.cpp
++++ b/src/pow.cpp
+@@ -59,6 +59,7 @@ unsigned int AsertNextWork(int64_t prev_height, int64_t prev_time, const Consens
+     anchor.SetCompact(params.nAsertAnchorBits);
+ 
+     const int64_t offset{(prev_time - params.nAsertAnchorTime) - params.nPowTargetSpacing * prev_height};
++    // Rounds toward zero, as aserti3-2d specifies. Other implementations must do the same.
+     const int64_t exponent{offset * 65536 / params.nAsertHalfLife};
+     const int64_t shifts{exponent >> 16};
+     const uint64_t frac{static_cast<uint64_t>(exponent & 0xffff)};
+diff --git a/src/rxpow.cpp b/src/rxpow.cpp
+index 7fb2033..fb9b16e 100644
+--- a/src/rxpow.cpp
++++ b/src/rxpow.cpp
+@@ -8,6 +8,7 @@
+ #include <chain.h>
+ #include <crypto/rx/src/randomx.h>
+ #include <hash.h>
++#include <logging.h>
+ #include <pow.h>
+ #include <streams.h>
+ #include <sync.h>
+@@ -17,10 +18,10 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <deque>
++#include <exception>
+ #include <list>
+ #include <memory>
+ #include <mutex>
+-#include <new>
+ #include <thread>
+ #include <unordered_set>
+ #include <vector>
+@@ -30,6 +31,14 @@ namespace {
+ 
+ std::atomic<uint64_t> g_hash_count{0};
+ 
++/** Without a cache or machine no block can be judged. Treating that as "invalid" would
++ *  split this node off the chain, so end the process like any other out-of-memory case. */
++[[noreturn]] void OutOfMemory()
++{
++    LogError("Out of memory for RandomX. Terminating.");
++    std::terminate();
++}
++
+ /** One initialised key cache plus the virtual machines that were created for it. */
+ class KeyCache
+ {
+@@ -69,8 +78,7 @@ private:
+             m_flags = static_cast<randomx_flags>(m_flags & ~RANDOMX_FLAG_JIT);
+             m_cache = randomx_alloc_cache(m_flags);
+         }
+-        // Without the cache no block can be judged. Guessing would split the chain, so stop.
+-        if (!m_cache) throw std::bad_alloc{};
++        if (!m_cache) OutOfMemory();
+         randomx_init_cache(m_cache, m_key.data(), m_key.size());
+     }
+ 
+@@ -86,7 +94,7 @@ private:
+         }
+         randomx_vm* vm{randomx_create_vm(m_flags, m_cache, nullptr)};
+         if (!vm) vm = randomx_create_vm(static_cast<randomx_flags>(m_flags & ~RANDOMX_FLAG_JIT), m_cache, nullptr);
+-        if (!vm) throw std::bad_alloc{};
++        if (!vm) OutOfMemory();
+         return vm;
+     }
+ 
+diff --git a/src/test/lab_tests.cpp b/src/test/lab_tests.cpp
+index 91e3c75..797a4d0 100644
+--- a/src/test/lab_tests.cpp
++++ b/src/test/lab_tests.cpp
+@@ -27,7 +27,7 @@ std::vector<CBlockHeader> MineHeaders(int count)
+ {
+     const auto& params{Fast().GetConsensus()};
+     std::vector<CBlockHeader> ret;
+-    CBlockHeader prev{Fast().GenesisBlock().GetBlockHeader()};
++    CBlockHeader prev{Fast().GenesisBlock()};
+     for (int h = 1; h <= count; ++h) {
+         CBlockHeader next;
+         next.nVersion = 4;
+@@ -121,14 +121,14 @@ BOOST_AUTO_TEST_CASE(genesis_proof)
+ {
+     for (const bool fast : {false, true}) {
+         const auto params{CChainParams::Lab(fast)};
+-        const CBlockHeader header{params->GenesisBlock().GetBlockHeader()};
++        const CBlockHeader header{params->GenesisBlock()};
+         BOOST_CHECK(rxpow::Check(header, rxpow::KeyForNext(nullptr, params->GetConsensus()), params->GetConsensus()));
+         BOOST_CHECK_EQUAL(params->GenesisBlock().vtx.at(0)->GetValueOut(), 0);
+         BOOST_CHECK(params->GenesisBlock().vtx.at(0)->vout.at(0).scriptPubKey.IsUnspendable());
+     }
+     // Same value as tools/genesis.py, which does not use any node code.
+     const auto lab{CChainParams::Lab(false)};
+-    BOOST_CHECK_EQUAL(rxpow::Hash(lab->GenesisBlock().GetBlockHeader(), uint256::ZERO).GetHex(), "0006b82c99438b3440a825d2d77b3c8e2c4d6e72da48f44ecbeb9cc167fc2588");
++    BOOST_CHECK_EQUAL(rxpow::Hash(lab->GenesisBlock(), uint256::ZERO).GetHex(), "0006b82c99438b3440a825d2d77b3c8e2c4d6e72da48f44ecbeb9cc167fc2588");
+ }
+ 
+ BOOST_AUTO_TEST_CASE(check_rejects_and_caches)
+@@ -152,7 +152,7 @@ BOOST_AUTO_TEST_CASE(presync_rejects_invented_work)
+ {
+     const auto& p{Fast().GetConsensus()};
+     const uint256 genesis_hash{p.hashGenesisBlock};
+-    CBlockIndex start{Fast().GenesisBlock().GetBlockHeader()};
++    CBlockIndex start{Fast().GenesisBlock()};
+     start.phashBlock = &genesis_hash;
+     start.nChainWork = GetBlockProof(start);
+     const arith_uint256 unreachable{~arith_uint256{0}};
+@@ -162,7 +162,7 @@ BOOST_AUTO_TEST_CASE(presync_rejects_invented_work)
+     // pass by luck at this difficulty, so with 1/64 sampling 4000 headers leave a
+     // chance of about (1 - 1/128)^4000 < 1e-13 to get through.
+     std::vector<CBlockHeader> fake;
+-    CBlockHeader prev{Fast().GenesisBlock().GetBlockHeader()};
++    CBlockHeader prev{Fast().GenesisBlock()};
+     for (int h = 1; h <= 2000; ++h) {
+         CBlockHeader next;
+         next.nVersion = 4;
+-- 
+2.43.0
+

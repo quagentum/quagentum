@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Mon, 28 Dec 2026 13:34:21 +0000
+Subject: [PATCH 38/46] doc: name the Quagentum developers as copyright holders
+ of new files
+
+Files added by this project said "The coinlab developers", a working name.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/coinlab-pq.cpp                  | 2 +-
+ src/rxpow.cpp                       | 2 +-
+ src/rxpow.h                         | 2 +-
+ src/script/p2mr.cpp                 | 2 +-
+ src/script/p2mr.h                   | 2 +-
+ src/script/pqsig.cpp                | 2 +-
+ src/script/pqsig.h                  | 2 +-
+ src/test/fuzz/work_subsidy.cpp      | 2 +-
+ src/test/lab_tests.cpp              | 2 +-
+ src/wallet/pqspkm.cpp               | 2 +-
+ src/wallet/pqspkm.h                 | 2 +-
+ src/wallet/rpc/pq.cpp               | 2 +-
+ src/wallet/test/pq_wallet_tests.cpp | 2 +-
+ 13 files changed, 13 insertions(+), 13 deletions(-)
+
+diff --git a/src/coinlab-pq.cpp b/src/coinlab-pq.cpp
+index 0f00065..3b967be 100644
+--- a/src/coinlab-pq.cpp
++++ b/src/coinlab-pq.cpp
+@@ -1,4 +1,4 @@
+-// Copyright (c) 2026 The coinlab developers
++// Copyright (c) 2026 The Quagentum developers
+ // Distributed under the MIT software license, see the accompanying
+ // file COPYING or http://www.opensource.org/licenses/mit-license.php.
+ //
+diff --git a/src/rxpow.cpp b/src/rxpow.cpp
+index fb9b16e..919bb06 100644
+--- a/src/rxpow.cpp
++++ b/src/rxpow.cpp
+@@ -1,4 +1,4 @@
+-// Copyright (c) 2026-present The coinlab developers
++// Copyright (c) 2026-present The Quagentum developers
+ // Distributed under the MIT software license, see the accompanying
+ // file COPYING or http://www.opensource.org/licenses/mit-license.php.
+ 
+diff --git a/src/rxpow.h b/src/rxpow.h
+index 2bcd875..e9a25e0 100644
+--- a/src/rxpow.h
++++ b/src/rxpow.h
+@@ -1,4 +1,4 @@
+-// Copyright (c) 2026-present The coinlab developers
++// Copyright (c) 2026-present The Quagentum developers
+ // Distributed under the MIT software license, see the accompanying
+ // file COPYING or http://www.opensource.org/licenses/mit-license.php.
+ 
+diff --git a/src/script/p2mr.cpp b/src/script/p2mr.cpp
+index f5c9399..e33edcb 100644
+--- a/src/script/p2mr.cpp
++++ b/src/script/p2mr.cpp
+@@ -1,4 +1,4 @@
+-// Copyright (c) 2026 The coinlab developers
++// Copyright (c) 2026 The Quagentum developers
+ // Distributed under the MIT software license, see the accompanying
+ // file COPYING or http://www.opensource.org/licenses/mit-license.php.
+ 
+diff --git a/src/script/p2mr.h b/src/script/p2mr.h
+index 1c3ce25..77589f7 100644
+--- a/src/script/p2mr.h
++++ b/src/script/p2mr.h
+@@ -1,4 +1,4 @@
+-// Copyright (c) 2026 The coinlab developers
++// Copyright (c) 2026 The Quagentum developers
+ // Distributed under the MIT software license, see the accompanying
+ // file COPYING or http://www.opensource.org/licenses/mit-license.php.
+ 
+diff --git a/src/script/pqsig.cpp b/src/script/pqsig.cpp
+index af84946..acb52b3 100644
+--- a/src/script/pqsig.cpp
++++ b/src/script/pqsig.cpp
+@@ -1,5 +1,5 @@
+ // Copyright (c) 2026 The pq-softfork prototype authors
+-// Copyright (c) 2026 The coinlab developers
++// Copyright (c) 2026 The Quagentum developers
+ // Distributed under the MIT software license, see the accompanying
+ // file COPYING or http://www.opensource.org/licenses/mit-license.php.
+ 
+diff --git a/src/script/pqsig.h b/src/script/pqsig.h
+index c7c1230..d322573 100644
+--- a/src/script/pqsig.h
++++ b/src/script/pqsig.h
+@@ -1,5 +1,5 @@
+ // Copyright (c) 2026 The pq-softfork prototype authors
+-// Copyright (c) 2026 The coinlab developers
++// Copyright (c) 2026 The Quagentum developers
+ // Distributed under the MIT software license, see the accompanying
+ // file COPYING or http://www.opensource.org/licenses/mit-license.php.
+ //
+diff --git a/src/test/fuzz/work_subsidy.cpp b/src/test/fuzz/work_subsidy.cpp
+index 673b487..30c74cc 100644
+--- a/src/test/fuzz/work_subsidy.cpp
++++ b/src/test/fuzz/work_subsidy.cpp
+@@ -1,4 +1,4 @@
+-// Copyright (c) 2026 The coinlab developers
++// Copyright (c) 2026 The Quagentum developers
+ // Distributed under the MIT software license, see the accompanying
+ // file COPYING or http://www.opensource.org/licenses/mit-license.php.
+ 
+diff --git a/src/test/lab_tests.cpp b/src/test/lab_tests.cpp
+index 73e465b..6a151bf 100644
+--- a/src/test/lab_tests.cpp
++++ b/src/test/lab_tests.cpp
+@@ -1,4 +1,4 @@
+-// Copyright (c) 2026-present The coinlab developers
++// Copyright (c) 2026-present The Quagentum developers
+ // Distributed under the MIT software license, see the accompanying
+ // file COPYING or http://www.opensource.org/licenses/mit-license.php.
+ 
+diff --git a/src/wallet/pqspkm.cpp b/src/wallet/pqspkm.cpp
+index 32529f6..6e263bc 100644
+--- a/src/wallet/pqspkm.cpp
++++ b/src/wallet/pqspkm.cpp
+@@ -1,4 +1,4 @@
+-// Copyright (c) 2026 The coinlab developers
++// Copyright (c) 2026 The Quagentum developers
+ // Distributed under the MIT software license, see the accompanying
+ // file COPYING or http://www.opensource.org/licenses/mit-license.php.
+ 
+diff --git a/src/wallet/pqspkm.h b/src/wallet/pqspkm.h
+index 7340337..5c09873 100644
+--- a/src/wallet/pqspkm.h
++++ b/src/wallet/pqspkm.h
+@@ -1,4 +1,4 @@
+-// Copyright (c) 2026 The coinlab developers
++// Copyright (c) 2026 The Quagentum developers
+ // Distributed under the MIT software license, see the accompanying
+ // file COPYING or http://www.opensource.org/licenses/mit-license.php.
+ 
+diff --git a/src/wallet/rpc/pq.cpp b/src/wallet/rpc/pq.cpp
+index 85519e6..0c08f0f 100644
+--- a/src/wallet/rpc/pq.cpp
++++ b/src/wallet/rpc/pq.cpp
+@@ -1,4 +1,4 @@
+-// Copyright (c) 2026 The coinlab developers
++// Copyright (c) 2026 The Quagentum developers
+ // Distributed under the MIT software license, see the accompanying
+ // file COPYING or http://www.opensource.org/licenses/mit-license.php.
+ 
+diff --git a/src/wallet/test/pq_wallet_tests.cpp b/src/wallet/test/pq_wallet_tests.cpp
+index 0df1121..305252c 100644
+--- a/src/wallet/test/pq_wallet_tests.cpp
++++ b/src/wallet/test/pq_wallet_tests.cpp
+@@ -1,4 +1,4 @@
+-// Copyright (c) 2026 The coinlab developers
++// Copyright (c) 2026 The Quagentum developers
+ // Distributed under the MIT software license, see the accompanying
+ // file COPYING or http://www.opensource.org/licenses/mit-license.php.
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Sat, 19 Dec 2026 07:50:10 +0000
+Subject: [PATCH 23/46] lab_tests: fixed examples from the reference
+ implementation
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/test/lab_tests.cpp | 29 +++++++++++++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+
+diff --git a/src/test/lab_tests.cpp b/src/test/lab_tests.cpp
+index 3b676ab..5370b57 100644
+--- a/src/test/lab_tests.cpp
++++ b/src/test/lab_tests.cpp
+@@ -87,6 +87,35 @@ BOOST_AUTO_TEST_CASE(supply)
+         BOOST_CHECK(s >= 0 && s <= left);
+     }
+ 
++    // From tools/emission_ref.py (an independent implementation).
++    struct Known { uint32_t bits; int64_t issued; CAmount subsidy; };
++    for (const Known& k : std::vector<Known>{
++        {0x1f400000, 0, 1420},
++        {0x1f400000, 3333333333333333, 946},
++        {0x1f400000, 9999999000000000, 0},
++        {0x1e0377ae, 0, 6720027},
++        {0x1e0377ae, 3333333333333334, 4480017},
++        {0x1e0377ae, 9999998999999999, 0},
++        {0x1d3ba6fe, 0, 100000016},
++        {0x1d3ba6fe, 3333333333333335, 66666677},
++        {0x1d3ba6fe, 9999998999999998, 10},
++        {0x1c7fffff, 0, 11930466133},
++        {0x1c7fffff, 3333333333333336, 7953644088},
++        {0x1c7fffff, 9999998999999997, 1193},
++        {0x1b0404cb, 0, 26375428708},
++        {0x1b0404cb, 3333333333333337, 17583619138},
++        {0x1b0404cb, 9999998999999996, 2637},
++        {0x03000001, 0, 26375428708},
++        {0x03000001, 3333333333333338, 17583619138},
++        {0x03000001, 9999998999999995, 2637},
++        {0x207fffff, 0, 2},
++        {0x207fffff, 3333333333333339, 1},
++        {0x207fffff, 9999998999999994, 0},
++        {0x00000000, 0, 0},
++        {0x00000000, 3333333333333340, 0},
++        {0x00000000, 9999998999999993, 0},
++    }) BOOST_CHECK_EQUAL(GetWorkSubsidy(k.bits, k.issued, p), k.subsidy);
++
+     // A new founding address every nFoundingRotation blocks, never used again.
+     std::set<CScript> seen;
+     for (int h = 1; h <= p.nFoundingLastHeight; h += p.nFoundingRotation) {
+-- 
+2.43.0
+

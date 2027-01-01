@@ -1,0 +1,514 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Thu, 17 Dec 2026 02:48:02 +0000
+Subject: [PATCH 09/46] Bound script cost on post-quantum chains, fix the block
+ template, name the software Quagentum
+
+On chains that require a post-quantum signature in every spend: at most 201
+non-push opcodes per script, and 500 validation weight per Schnorr signature.
+Without them one block could take more than 4 seconds to check on one core.
+
+getblocktemplate built its placeholder coinbase with OP_TRUE, which these
+chains reject, so miners could not get work. It now uses a P2MR output.
+
+Also: 48 founding roots, BIP-360 vectors, cost limit tests and benchmarks.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ CMakeLists.txt                       |   8 +-
+ src/clientversion.cpp                |   4 +-
+ src/common/args.cpp                  |  16 +--
+ src/kernel/lab_founding_roots.inc    |  48 +++++++++
+ src/policy/feerate.h                 |   2 +-
+ src/rpc/mining.cpp                   |   5 +-
+ src/script/interpreter.cpp           |   7 +-
+ src/script/script.h                  |   4 +
+ src/test/amount_tests.cpp            |   6 +-
+ src/test/p2mr_pq_tests.cpp           | 150 ++++++++++++++++++++++++---
+ src/test/transaction_tests.cpp       |   9 ++
+ src/test/txvalidationcache_tests.cpp |   2 +
+ 12 files changed, 225 insertions(+), 36 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e5de418..597d279 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -26,7 +26,7 @@ get_directory_property(precious_variables CACHE_VARIABLES)
+ #=============================
+ # Project / Package metadata
+ #=============================
+-set(CLIENT_NAME "Bitcoin Core")
++set(CLIENT_NAME "Quagentum")
+ set(CLIENT_VERSION_MAJOR 31)
+ set(CLIENT_VERSION_MINOR 3)
+ set(CLIENT_VERSION_BUILD 0)
+@@ -52,8 +52,8 @@ set(CMAKE_TRY_COMPILE_PLATFORM_VARIABLES
+ 
+ project(BitcoinCore
+   VERSION ${CLIENT_VERSION_MAJOR}.${CLIENT_VERSION_MINOR}.${CLIENT_VERSION_BUILD}
+-  DESCRIPTION "Bitcoin client software"
+-  HOMEPAGE_URL "https://bitcoincore.org/"
++  DESCRIPTION "Quagentum client software, based on Bitcoin Core"
++  HOMEPAGE_URL "https://quagentum.com/"
+   LANGUAGES NONE
+ )
+ 
+@@ -64,7 +64,7 @@ endif()
+ 
+ set(COPYRIGHT_HOLDERS "The %s developers")
+ set(COPYRIGHT_HOLDERS_FINAL "The ${CLIENT_NAME} developers")
+-set(CLIENT_BUGREPORT "https://github.com/bitcoin/bitcoin/issues")
++set(CLIENT_BUGREPORT "https://quagentum.com/")
+ 
+ #=============================
+ # Language setup
+diff --git a/src/clientversion.cpp b/src/clientversion.cpp
+index 8661011..7455c2e 100644
+--- a/src/clientversion.cpp
++++ b/src/clientversion.cpp
+@@ -21,7 +21,7 @@ using util::Join;
+  * for both bitcoind and bitcoin-qt, to make it harder for attackers to
+  * target servers or GUI users specifically.
+  */
+-const std::string UA_NAME("Satoshi");
++const std::string UA_NAME("Quagentum");
+ 
+ 
+ #include <bitcoin-build-info.h>
+@@ -94,7 +94,7 @@ std::string LicenseInfo()
+                      CLIENT_NAME, "<" CLIENT_URL ">")
+                .translated +
+            "\n" +
+-           strprintf(_("The source code is available from %s."), URL_SOURCE_CODE).translated +
++           strprintf(_("Based on Bitcoin Core. The source code of Bitcoin Core is available from %s."), URL_SOURCE_CODE).translated +
+            "\n" +
+            "\n" +
+            _("This is experimental software.") + "\n" +
+diff --git a/src/common/args.cpp b/src/common/args.cpp
+index 54816a7..35bd9f8 100644
+--- a/src/common/args.cpp
++++ b/src/common/args.cpp
+@@ -759,18 +759,18 @@ bool HasTestOption(const ArgsManager& args, const std::string& test_option)
+ fs::path GetDefaultDataDir()
+ {
+     // Windows:
+-    //   old: C:\Users\Username\AppData\Roaming\Bitcoin
+-    //   new: C:\Users\Username\AppData\Local\Bitcoin
+-    // macOS: ~/Library/Application Support/Bitcoin
+-    // Unix-like: ~/.bitcoin
++    //   old: C:\Users\Username\AppData\Roaming\Quagentum
++    //   new: C:\Users\Username\AppData\Local\Quagentum
++    // macOS: ~/Library/Application Support/Quagentum
++    // Unix-like: ~/.quagentum
+ #ifdef WIN32
+     // Windows
+     // Check for existence of datadir in old location and keep it there
+-    fs::path legacy_path = GetSpecialFolderPath(CSIDL_APPDATA) / "Bitcoin";
++    fs::path legacy_path = GetSpecialFolderPath(CSIDL_APPDATA) / "Quagentum";
+     if (fs::exists(legacy_path)) return legacy_path;
+ 
+     // Otherwise, fresh installs can start in the new, "proper" location
+-    return GetSpecialFolderPath(CSIDL_LOCAL_APPDATA) / "Bitcoin";
++    return GetSpecialFolderPath(CSIDL_LOCAL_APPDATA) / "Quagentum";
+ #else
+     fs::path pathRet;
+     char* pszHome = getenv("HOME");
+@@ -780,10 +780,10 @@ fs::path GetDefaultDataDir()
+         pathRet = fs::path(pszHome);
+ #ifdef __APPLE__
+     // macOS
+-    return pathRet / "Library/Application Support/Bitcoin";
++    return pathRet / "Library/Application Support/Quagentum";
+ #else
+     // Unix-like
+-    return pathRet / ".bitcoin";
++    return pathRet / ".quagentum";
+ #endif
+ #endif
+ }
+diff --git a/src/kernel/lab_founding_roots.inc b/src/kernel/lab_founding_roots.inc
+index 6f6257c..a0664d6 100644
+--- a/src/kernel/lab_founding_roots.inc
++++ b/src/kernel/lab_founding_roots.inc
+@@ -1,3 +1,51 @@
+ // Made by tools/founding.py. Do not edit.
+ static const std::vector<uint256> LAB_FOUNDING_ROOTS{
++    uint256{std::array<unsigned char, 32>{0x3c, 0x30, 0x64, 0xc4, 0xf7, 0x74, 0xf5, 0x2a, 0x78, 0x77, 0x5d, 0x69, 0x72, 0x60, 0x67, 0x6d, 0x65, 0x23, 0x55, 0x19, 0x2d, 0x33, 0x99, 0x3b, 0x1a, 0x06, 0x8d, 0x6b, 0x97, 0xeb, 0x2f, 0x4b}},
++    uint256{std::array<unsigned char, 32>{0x32, 0xb9, 0x49, 0xc1, 0x15, 0x7d, 0x27, 0xc2, 0xaf, 0xb2, 0x5c, 0x97, 0x80, 0xdc, 0xdc, 0xb2, 0xf0, 0x21, 0x35, 0xe7, 0x2a, 0x7d, 0xfb, 0xff, 0xc3, 0x92, 0x24, 0x84, 0x68, 0x23, 0x66, 0xa9}},
++    uint256{std::array<unsigned char, 32>{0x1b, 0x03, 0x17, 0xe1, 0xf2, 0xae, 0xef, 0xf7, 0xb4, 0xc5, 0x18, 0x1b, 0xe0, 0x76, 0xf2, 0x41, 0x46, 0x50, 0xff, 0xee, 0x9f, 0xa3, 0xfc, 0x8a, 0x03, 0x97, 0xd6, 0xf0, 0x45, 0x6f, 0x93, 0x18}},
++    uint256{std::array<unsigned char, 32>{0x13, 0x43, 0xa2, 0x2d, 0x63, 0x74, 0x93, 0xbc, 0x96, 0x49, 0xa7, 0xaf, 0x9e, 0x6f, 0xa7, 0x1d, 0xc9, 0xdf, 0xfd, 0xb0, 0x8e, 0x74, 0xa7, 0xd8, 0x3f, 0x74, 0xf1, 0x40, 0x33, 0x06, 0x8c, 0xb1}},
++    uint256{std::array<unsigned char, 32>{0x91, 0x15, 0xd1, 0xe4, 0xdf, 0x04, 0x3c, 0x2f, 0x30, 0x02, 0x80, 0xfd, 0xa6, 0xff, 0x49, 0x5b, 0x44, 0x8a, 0x47, 0x3a, 0xd1, 0xc8, 0x1e, 0x77, 0x3f, 0xdf, 0xb0, 0xb7, 0x98, 0xac, 0xdb, 0x7a}},
++    uint256{std::array<unsigned char, 32>{0x70, 0x29, 0xb0, 0x09, 0x85, 0x7a, 0xab, 0xa1, 0x9b, 0x61, 0xb8, 0x47, 0x10, 0xf8, 0xfe, 0x3a, 0xe2, 0x4d, 0xeb, 0xa3, 0x29, 0x56, 0x59, 0x58, 0x7f, 0x77, 0x52, 0xf6, 0x4a, 0x64, 0x21, 0x2b}},
++    uint256{std::array<unsigned char, 32>{0x0b, 0xca, 0x18, 0x74, 0xe1, 0x86, 0xd6, 0x3b, 0xa5, 0xcc, 0x41, 0x14, 0x1d, 0x09, 0xb2, 0x66, 0x5c, 0xef, 0xf9, 0xac, 0xbd, 0xb6, 0x92, 0xec, 0xf9, 0xa1, 0xb7, 0xca, 0x54, 0x15, 0x6c, 0x75}},
++    uint256{std::array<unsigned char, 32>{0x59, 0xcb, 0x54, 0xba, 0x83, 0xa3, 0x0f, 0x25, 0xa7, 0x2e, 0xd4, 0xa0, 0xde, 0x59, 0x05, 0x6d, 0x98, 0x4d, 0x02, 0xc7, 0xe8, 0x07, 0xd3, 0x42, 0xd9, 0xe8, 0x20, 0x91, 0x63, 0xa9, 0x64, 0x3e}},
++    uint256{std::array<unsigned char, 32>{0xc0, 0x1f, 0x14, 0x45, 0xf9, 0x7b, 0xd2, 0x71, 0x4c, 0x86, 0x54, 0xab, 0x57, 0x81, 0x2e, 0xb8, 0x20, 0x84, 0x1c, 0xb7, 0x96, 0x1a, 0xa0, 0x53, 0xd1, 0x74, 0x80, 0xb6, 0x5f, 0xb5, 0x1f, 0x10}},
++    uint256{std::array<unsigned char, 32>{0x22, 0xf2, 0xa6, 0xa9, 0x4a, 0xa1, 0x4a, 0xd7, 0x53, 0x1c, 0x82, 0xca, 0x40, 0x43, 0x62, 0x4a, 0x3a, 0xa2, 0x4e, 0xa2, 0xff, 0xac, 0x72, 0xcc, 0x53, 0xb2, 0x4f, 0x38, 0x2b, 0xc1, 0xbf, 0x3e}},
++    uint256{std::array<unsigned char, 32>{0xac, 0x1a, 0x5d, 0xad, 0x71, 0xd3, 0x62, 0x79, 0x9b, 0x32, 0xc5, 0xef, 0x3e, 0x24, 0xd8, 0xa9, 0x6e, 0xca, 0xbd, 0x58, 0xd1, 0xc2, 0xb2, 0xd2, 0xa4, 0xda, 0xf1, 0xa9, 0x6f, 0xe8, 0xdf, 0x73}},
++    uint256{std::array<unsigned char, 32>{0xfb, 0xe6, 0xd4, 0x88, 0x54, 0x8a, 0x4e, 0x15, 0x82, 0xbc, 0x89, 0x1c, 0x78, 0x09, 0xe3, 0x37, 0xcd, 0x2c, 0x14, 0x3c, 0xe4, 0x1c, 0x49, 0xd2, 0x11, 0xcd, 0x7d, 0x69, 0xa9, 0x7e, 0x7e, 0xb1}},
++    uint256{std::array<unsigned char, 32>{0xf5, 0x3d, 0x79, 0xc0, 0xab, 0x0d, 0xcd, 0x81, 0xda, 0xde, 0x09, 0x57, 0xf7, 0xac, 0x7f, 0x2f, 0xb2, 0xb0, 0x40, 0x8d, 0xaf, 0xad, 0x33, 0x34, 0x06, 0xf2, 0xd8, 0x02, 0xce, 0x2d, 0xaa, 0xf7}},
++    uint256{std::array<unsigned char, 32>{0xc4, 0xa7, 0xe6, 0x30, 0x16, 0xfb, 0x0e, 0x14, 0x49, 0x12, 0x21, 0x24, 0xae, 0x3d, 0xed, 0x78, 0xc2, 0xfa, 0x2b, 0x61, 0x07, 0xed, 0x7a, 0xc0, 0x5c, 0xfe, 0xde, 0x24, 0x5e, 0xb4, 0xca, 0x64}},
++    uint256{std::array<unsigned char, 32>{0x90, 0xd9, 0xe7, 0xf1, 0x83, 0xf3, 0x0b, 0x3d, 0xa1, 0xc5, 0xf7, 0x32, 0x9e, 0x72, 0x7c, 0xbf, 0x16, 0x7c, 0xd4, 0x22, 0x0c, 0x6e, 0x49, 0xc8, 0x6b, 0xca, 0x26, 0xd7, 0x64, 0xdd, 0xa6, 0x96}},
++    uint256{std::array<unsigned char, 32>{0xcc, 0x20, 0xd8, 0xe4, 0x2f, 0xb7, 0x3b, 0x34, 0x4d, 0xab, 0xe1, 0x85, 0xc8, 0x31, 0xf3, 0x0b, 0x8a, 0xd4, 0xa0, 0x9f, 0xe5, 0x10, 0xb0, 0x72, 0x63, 0xff, 0x78, 0x92, 0x5d, 0x49, 0x2d, 0xbd}},
++    uint256{std::array<unsigned char, 32>{0x36, 0x85, 0xe3, 0x1a, 0xee, 0xb5, 0x58, 0xef, 0x6f, 0x6e, 0xb8, 0x31, 0xa4, 0xf5, 0x57, 0x25, 0x5f, 0xa9, 0xbf, 0xc1, 0xab, 0x01, 0x28, 0x16, 0xac, 0x75, 0x57, 0xe3, 0xb9, 0xc1, 0x3b, 0x46}},
++    uint256{std::array<unsigned char, 32>{0x6c, 0x36, 0xa8, 0xaf, 0x0c, 0x1b, 0x8b, 0x30, 0xb5, 0xb3, 0x97, 0x00, 0x4f, 0x3f, 0x2a, 0xbb, 0xa3, 0x2a, 0xfe, 0x3e, 0x06, 0x3f, 0x5f, 0xc5, 0x1d, 0xe3, 0x39, 0xb9, 0x67, 0x0e, 0x8c, 0xcb}},
++    uint256{std::array<unsigned char, 32>{0xbc, 0x04, 0xb7, 0xc5, 0x0d, 0x91, 0x3e, 0xe0, 0xc3, 0xaf, 0x0f, 0xe6, 0x3c, 0x50, 0x8d, 0xfc, 0x41, 0xad, 0xaa, 0x51, 0xe1, 0xac, 0xc2, 0xd1, 0x20, 0xd4, 0x3b, 0x54, 0xa1, 0x9d, 0xee, 0xa5}},
++    uint256{std::array<unsigned char, 32>{0xb4, 0x60, 0x74, 0x86, 0x34, 0xcd, 0xb7, 0x7d, 0x8b, 0x89, 0x1b, 0x1d, 0xb5, 0x68, 0x34, 0x73, 0x4d, 0xb1, 0xd4, 0x37, 0x44, 0x85, 0x84, 0x2a, 0xa6, 0x8a, 0x2e, 0xf0, 0x37, 0x73, 0x4b, 0x50}},
++    uint256{std::array<unsigned char, 32>{0xa0, 0x64, 0xfe, 0x1a, 0x0d, 0xaa, 0x1a, 0xd9, 0xbb, 0xf6, 0x53, 0xfd, 0xcb, 0xcc, 0x76, 0x6e, 0xe7, 0x62, 0x23, 0x30, 0x2e, 0x5e, 0x99, 0xff, 0x10, 0x5f, 0x72, 0x4c, 0x1d, 0xc2, 0x92, 0xd8}},
++    uint256{std::array<unsigned char, 32>{0xaf, 0x3d, 0xb7, 0xb7, 0x78, 0x1d, 0xf3, 0x1a, 0x49, 0x67, 0x21, 0xb1, 0x37, 0x04, 0x56, 0xab, 0x3e, 0x30, 0x82, 0xff, 0x06, 0x10, 0x88, 0x2e, 0x31, 0x6c, 0xe0, 0x7a, 0x60, 0xc9, 0x1a, 0xad}},
++    uint256{std::array<unsigned char, 32>{0xfe, 0x51, 0xf9, 0xda, 0x90, 0x3c, 0x41, 0xf3, 0x0e, 0xa0, 0x80, 0xa3, 0x25, 0x8b, 0xf3, 0xe1, 0xa6, 0x0d, 0x3f, 0x90, 0xd7, 0x1b, 0x7c, 0xe7, 0x03, 0x03, 0xb1, 0x25, 0x53, 0x6a, 0x6d, 0x70}},
++    uint256{std::array<unsigned char, 32>{0x99, 0x61, 0x83, 0xa3, 0xe2, 0x99, 0x0c, 0xcd, 0xb8, 0xbe, 0x3b, 0xfd, 0x02, 0x36, 0x76, 0x67, 0xbe, 0x08, 0xc7, 0x99, 0x3b, 0xb5, 0xfa, 0x3a, 0xef, 0x5b, 0x1c, 0xd7, 0xb9, 0x3c, 0xb2, 0x87}},
++    uint256{std::array<unsigned char, 32>{0x3c, 0x4a, 0x20, 0xc6, 0x75, 0x0e, 0xfa, 0x7e, 0xa1, 0x55, 0xb5, 0x24, 0x27, 0xc7, 0x8f, 0xf2, 0xee, 0x8c, 0xc1, 0xad, 0x42, 0x2c, 0x4f, 0x23, 0x0e, 0xdb, 0x66, 0x4f, 0xda, 0x66, 0x35, 0xfc}},
++    uint256{std::array<unsigned char, 32>{0x25, 0x9c, 0xcf, 0x32, 0xd3, 0x8e, 0x49, 0x5b, 0x1d, 0xe6, 0x41, 0x00, 0x78, 0xe5, 0xbb, 0x09, 0xbe, 0x76, 0x1a, 0x23, 0xf9, 0x69, 0x62, 0xf6, 0x01, 0x9e, 0xdc, 0xba, 0xdd, 0xe0, 0x0a, 0x4b}},
++    uint256{std::array<unsigned char, 32>{0xac, 0xb5, 0x8d, 0x33, 0x85, 0x2a, 0x76, 0x77, 0x33, 0x1a, 0x1f, 0x89, 0x37, 0x16, 0x6c, 0x9e, 0x18, 0xa2, 0x77, 0x4d, 0xb7, 0xc6, 0x15, 0x18, 0x0b, 0x05, 0x7b, 0x92, 0xcf, 0xcd, 0x8f, 0xca}},
++    uint256{std::array<unsigned char, 32>{0xc1, 0x85, 0xc7, 0xee, 0x99, 0x84, 0xd3, 0x49, 0x37, 0xb3, 0x6e, 0x86, 0xdc, 0x45, 0xb4, 0x68, 0xa8, 0xf1, 0x0e, 0xd9, 0x5e, 0xe7, 0xeb, 0xe0, 0x3c, 0x7c, 0x7a, 0x9e, 0xb1, 0x69, 0x74, 0x82}},
++    uint256{std::array<unsigned char, 32>{0xa8, 0x87, 0x6b, 0x6d, 0x51, 0x65, 0xe5, 0x9c, 0x3f, 0x92, 0xba, 0xb6, 0x16, 0x39, 0x23, 0xc3, 0x82, 0xa2, 0x61, 0x49, 0xc1, 0x7b, 0x39, 0xfa, 0xea, 0xb1, 0x37, 0xfc, 0x05, 0x41, 0xe2, 0x1f}},
++    uint256{std::array<unsigned char, 32>{0xfa, 0x72, 0x65, 0x56, 0x54, 0x5a, 0xf4, 0x40, 0x9d, 0x46, 0x9a, 0x6c, 0x96, 0x68, 0x7f, 0x47, 0x21, 0x52, 0xe0, 0x15, 0x45, 0x40, 0xbe, 0x71, 0xc0, 0x07, 0xc5, 0x30, 0x8c, 0x6f, 0x15, 0xc0}},
++    uint256{std::array<unsigned char, 32>{0x3e, 0x9b, 0x81, 0xd5, 0x0d, 0xbb, 0xf6, 0x1d, 0x05, 0xa1, 0xe2, 0x7e, 0x72, 0x57, 0xdc, 0x12, 0xa6, 0xc4, 0xc2, 0x7c, 0x65, 0x93, 0xed, 0x60, 0xa6, 0x55, 0xd4, 0x44, 0x5a, 0x49, 0x41, 0x8e}},
++    uint256{std::array<unsigned char, 32>{0x6e, 0x94, 0xcc, 0x9c, 0x46, 0x8a, 0xab, 0xd3, 0x3a, 0x8c, 0x84, 0x87, 0x25, 0xc5, 0xd5, 0xa5, 0x13, 0x97, 0x9f, 0xf5, 0x37, 0xd3, 0x79, 0x0e, 0xcd, 0x15, 0xdd, 0x1e, 0x1f, 0xa8, 0xcc, 0x64}},
++    uint256{std::array<unsigned char, 32>{0x2c, 0xe3, 0xe3, 0x03, 0x10, 0xa0, 0x25, 0x6a, 0x72, 0xad, 0x4a, 0xdf, 0xab, 0x07, 0xd9, 0xee, 0x15, 0xc2, 0x79, 0xd8, 0x07, 0xcc, 0x59, 0x94, 0xf5, 0x2c, 0x31, 0x6c, 0x6b, 0x46, 0xd4, 0x75}},
++    uint256{std::array<unsigned char, 32>{0xd2, 0x22, 0x9c, 0xd0, 0x57, 0xf7, 0xbf, 0x10, 0x83, 0x19, 0x74, 0x30, 0x27, 0x6f, 0x13, 0x34, 0x76, 0xcb, 0xe8, 0x7e, 0x63, 0x96, 0x59, 0xba, 0xf5, 0xd2, 0x35, 0x3d, 0x6a, 0xea, 0x90, 0x13}},
++    uint256{std::array<unsigned char, 32>{0xe0, 0x94, 0x2e, 0x5e, 0x16, 0x2e, 0xf8, 0xae, 0x4b, 0x9b, 0xda, 0x67, 0xac, 0xa1, 0x98, 0x5e, 0x7b, 0x88, 0xf4, 0xae, 0x3c, 0xb4, 0x6d, 0x21, 0xad, 0x3a, 0xdc, 0xf9, 0x53, 0xbb, 0x23, 0x4e}},
++    uint256{std::array<unsigned char, 32>{0xab, 0x33, 0x84, 0x9d, 0xc1, 0x5b, 0x56, 0x2b, 0xfc, 0x12, 0x6c, 0xb8, 0x60, 0x41, 0xf5, 0x90, 0x5e, 0x13, 0xa0, 0x22, 0x2c, 0x90, 0x7f, 0x74, 0x09, 0x19, 0x55, 0xaa, 0xf5, 0x60, 0x1a, 0x96}},
++    uint256{std::array<unsigned char, 32>{0x3b, 0xb8, 0x5e, 0x8d, 0xef, 0x9e, 0x26, 0xcd, 0xed, 0x03, 0xc2, 0x71, 0xbd, 0xc9, 0x9a, 0xb2, 0xdd, 0xcf, 0x03, 0xb1, 0x42, 0xd7, 0x02, 0xcb, 0x28, 0x7f, 0x90, 0x6d, 0x39, 0x32, 0x55, 0xd0}},
++    uint256{std::array<unsigned char, 32>{0x91, 0x7d, 0x08, 0xbc, 0x19, 0xa7, 0xfb, 0x66, 0xba, 0x71, 0x7b, 0xdb, 0x4b, 0xb9, 0x2c, 0xe3, 0x22, 0x4a, 0x46, 0x1f, 0x96, 0x65, 0x0e, 0x79, 0x90, 0xf5, 0xf9, 0x55, 0xc4, 0xe2, 0x5f, 0xc9}},
++    uint256{std::array<unsigned char, 32>{0xd8, 0x32, 0x41, 0xe2, 0x27, 0x61, 0x62, 0x9e, 0xd8, 0x99, 0x38, 0x88, 0x95, 0x6c, 0x80, 0xe5, 0x4f, 0x7a, 0x04, 0x73, 0x0b, 0xf9, 0x02, 0x0d, 0x82, 0xe5, 0x0d, 0xeb, 0xb8, 0x51, 0xb4, 0x46}},
++    uint256{std::array<unsigned char, 32>{0x11, 0x2d, 0x4b, 0x4b, 0x87, 0x66, 0x90, 0x68, 0x9d, 0x0d, 0xc6, 0x54, 0x51, 0xf1, 0x63, 0xeb, 0x9c, 0x67, 0xde, 0xa6, 0xeb, 0xfb, 0x36, 0x41, 0x01, 0xd9, 0xfe, 0xb0, 0xff, 0xa7, 0xd4, 0x6b}},
++    uint256{std::array<unsigned char, 32>{0x15, 0x0f, 0xa2, 0x29, 0x66, 0xb6, 0x12, 0x95, 0xd9, 0xb6, 0x54, 0xa0, 0xcd, 0x76, 0x21, 0xc6, 0xf7, 0xee, 0x4a, 0xe1, 0x98, 0x82, 0x03, 0xf1, 0x93, 0x84, 0x9b, 0x86, 0x89, 0x8e, 0x4c, 0xf8}},
++    uint256{std::array<unsigned char, 32>{0xfd, 0xd3, 0x5f, 0x3c, 0xd2, 0x0a, 0x94, 0x18, 0xe8, 0x55, 0xab, 0x4f, 0x7e, 0xc5, 0xda, 0xc5, 0x4d, 0xdc, 0xd1, 0xd0, 0xa0, 0xc2, 0x60, 0xff, 0x30, 0x0d, 0xf2, 0x5e, 0xb7, 0x14, 0x9c, 0xd4}},
++    uint256{std::array<unsigned char, 32>{0xc4, 0xd1, 0xc2, 0x80, 0x8f, 0x75, 0x10, 0xb5, 0xa5, 0xd6, 0xf4, 0xb3, 0x71, 0xcf, 0x63, 0x2d, 0x4c, 0x69, 0x62, 0xdb, 0xb2, 0xdb, 0xb4, 0x67, 0xc9, 0x72, 0x56, 0x39, 0x51, 0x2c, 0xcb, 0x4a}},
++    uint256{std::array<unsigned char, 32>{0xac, 0x20, 0xc1, 0x95, 0xdc, 0x24, 0xcf, 0xb6, 0x11, 0xb1, 0xd9, 0x59, 0x78, 0xc4, 0x53, 0x38, 0x17, 0xda, 0x46, 0xca, 0x5f, 0xae, 0x25, 0xe3, 0x2a, 0x3e, 0x25, 0x91, 0xc8, 0xff, 0x6a, 0xed}},
++    uint256{std::array<unsigned char, 32>{0x58, 0x0e, 0x5b, 0x63, 0xa4, 0x39, 0x38, 0x98, 0x88, 0x95, 0x41, 0x19, 0x49, 0xec, 0x2c, 0xcb, 0x14, 0x38, 0xbf, 0x24, 0xe9, 0xbf, 0x9c, 0x7b, 0x4b, 0x5c, 0xd3, 0x37, 0x68, 0xa6, 0x0a, 0x16}},
++    uint256{std::array<unsigned char, 32>{0xa2, 0x34, 0x48, 0x57, 0xf1, 0x4b, 0x32, 0x2e, 0xd0, 0x41, 0xbf, 0x27, 0x30, 0xc1, 0xfc, 0xd2, 0x58, 0x6e, 0x52, 0x2f, 0x4f, 0xed, 0x81, 0xda, 0x5c, 0x4c, 0x16, 0x62, 0x27, 0x63, 0xea, 0x88}},
++    uint256{std::array<unsigned char, 32>{0x02, 0x97, 0x64, 0xb9, 0x2c, 0x7b, 0xf7, 0xde, 0xa2, 0xf0, 0xd4, 0xfd, 0x40, 0x25, 0xa9, 0x13, 0x17, 0x91, 0x10, 0xbd, 0x88, 0x05, 0xfb, 0x2b, 0x38, 0xf3, 0xc3, 0x37, 0x7d, 0x85, 0xe4, 0x57}},
++    uint256{std::array<unsigned char, 32>{0x83, 0x94, 0xf0, 0x32, 0x99, 0x79, 0xd9, 0x38, 0xbe, 0x56, 0x5e, 0xd2, 0x3d, 0x38, 0xd3, 0x19, 0xd0, 0x19, 0x1f, 0x1b, 0x12, 0xba, 0xca, 0x3e, 0xd2, 0xb7, 0xca, 0x09, 0x75, 0xce, 0x0a, 0xaa}},
+ };
+diff --git a/src/policy/feerate.h b/src/policy/feerate.h
+index f6b49a1..5975440 100644
+--- a/src/policy/feerate.h
++++ b/src/policy/feerate.h
+@@ -16,7 +16,7 @@
+ #include <string>
+ #include <type_traits>
+ 
+-const std::string CURRENCY_UNIT = "BTC"; // One formatted unit
++const std::string CURRENCY_UNIT = "QGTM"; // One formatted unit
+ const std::string CURRENCY_ATOM = "sat"; // One indivisible minimum value unit
+ 
+ enum class FeeRateFormat {
+diff --git a/src/rpc/mining.cpp b/src/rpc/mining.cpp
+index 11861f0..db230c5 100644
+--- a/src/rpc/mining.cpp
++++ b/src/rpc/mining.cpp
+@@ -893,7 +893,10 @@ static RPCHelpMan getblocktemplate()
+         // a delay to each getblocktemplate call. This differs from typical
+         // long-lived IPC usage, where the overhead is paid only when creating
+         // the initial template.
+-        block_template = miner.createNewBlock({.include_dummy_extranonce = true}, /*cooldown=*/false);
++        // The caller replaces the coinbase script. OP_TRUE, the default, is not allowed on a
++        // post-quantum chain and would make the template fail its own validity test.
++        const CScript placeholder{consensusParams.fPostQuantum ? CScript() << OP_2 << std::vector<unsigned char>(WITNESS_V2_P2MR_SIZE) : CScript() << OP_TRUE};
++        block_template = miner.createNewBlock({.coinbase_output_script = placeholder, .include_dummy_extranonce = true}, /*cooldown=*/false);
+         CHECK_NONFATAL(block_template);
+ 
+ 
+diff --git a/src/script/interpreter.cpp b/src/script/interpreter.cpp
+index df60ada..738fb93 100644
+--- a/src/script/interpreter.cpp
++++ b/src/script/interpreter.cpp
+@@ -359,7 +359,7 @@ static bool EvalChecksigTapscript(const valtype& sig, const valtype& pubkey, Scr
+         // Implement the sigops/witnesssize ratio test.
+         // Passing with an upgradable public key version is also counted.
+         assert(execdata.m_validation_weight_left_init);
+-        execdata.m_validation_weight_left -= VALIDATION_WEIGHT_PER_SIGOP_PASSED;
++        execdata.m_validation_weight_left -= (flags & SCRIPT_VERIFY_PQ_REQUIRED) ? VALIDATION_WEIGHT_PER_SCHNORR_PQ_CHAIN : VALIDATION_WEIGHT_PER_SIGOP_PASSED;
+         if (execdata.m_validation_weight_left < 0) {
+             return set_error(serror, SCRIPT_ERR_TAPSCRIPT_VALIDATION_WEIGHT);
+         }
+@@ -509,7 +509,10 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript&
+             if (vchPushValue.size() > max_element_size)
+                 return set_error(serror, SCRIPT_ERR_PUSH_SIZE);
+ 
+-            if (sigversion == SigVersion::BASE || sigversion == SigVersion::WITNESS_V0) {
++            // BIP342 removed the opcode limit, which lets one script hash or copy for seconds. When
++            // every spend must carry a post-quantum signature, a limit per script bounds that work
++            // for the whole block.
++            if (sigversion == SigVersion::BASE || sigversion == SigVersion::WITNESS_V0 || (flags & SCRIPT_VERIFY_PQ_REQUIRED)) {
+                 // Note how OP_RESERVED does not count towards the opcode limit.
+                 if (opcode > OP_16 && ++nOpCount > MAX_OPS_PER_SCRIPT) {
+                     return set_error(serror, SCRIPT_ERR_OP_COUNT);
+diff --git a/src/script/script.h b/src/script/script.h
+index 54120b0..dd9cdd1 100644
+--- a/src/script/script.h
++++ b/src/script/script.h
+@@ -60,6 +60,10 @@ static constexpr unsigned int ANNEX_TAG = 0x50;
+ // Validation weight per passing signature (Tapscript only, see BIP 342).
+ static constexpr int64_t VALIDATION_WEIGHT_PER_SIGOP_PASSED{50};
+ 
++// The same for a Schnorr signature when SCRIPT_VERIFY_PQ_REQUIRED is set. With 50, a block could
++// hold 80,000 checks (more than 4 seconds on one core).
++static constexpr int64_t VALIDATION_WEIGHT_PER_SCHNORR_PQ_CHAIN{500};
++
+ // How much weight budget is added to the witness size (Tapscript only, see BIP 342).
+ static constexpr int64_t VALIDATION_WEIGHT_OFFSET{50};
+ 
+diff --git a/src/test/amount_tests.cpp b/src/test/amount_tests.cpp
+index e1630b4..e768665 100644
+--- a/src/test/amount_tests.cpp
++++ b/src/test/amount_tests.cpp
+@@ -128,7 +128,7 @@ BOOST_AUTO_TEST_CASE(BinaryOperatorTest)
+     BOOST_CHECK(a <= a);
+     BOOST_CHECK(b >= a);
+     BOOST_CHECK(b >= b);
+-    // a should be 0.00000002 BTC/kvB now
++    // a should be 0.00000002 QGTM/kvB now
+     a += a;
+     BOOST_CHECK(a == b);
+ }
+@@ -137,8 +137,8 @@ BOOST_AUTO_TEST_CASE(ToStringTest)
+ {
+     CFeeRate feeRate;
+     feeRate = CFeeRate(1);
+-    BOOST_CHECK_EQUAL(feeRate.ToString(), "0.00000001 BTC/kvB");
+-    BOOST_CHECK_EQUAL(feeRate.ToString(FeeRateFormat::BTC_KVB), "0.00000001 BTC/kvB");
++    BOOST_CHECK_EQUAL(feeRate.ToString(), "0.00000001 QGTM/kvB");
++    BOOST_CHECK_EQUAL(feeRate.ToString(FeeRateFormat::BTC_KVB), "0.00000001 QGTM/kvB");
+     BOOST_CHECK_EQUAL(feeRate.ToString(FeeRateFormat::SAT_VB), "0.001 sat/vB");
+ }
+ 
+diff --git a/src/test/p2mr_pq_tests.cpp b/src/test/p2mr_pq_tests.cpp
+index 05b2805..fe17a83 100644
+--- a/src/test/p2mr_pq_tests.cpp
++++ b/src/test/p2mr_pq_tests.cpp
+@@ -66,13 +66,13 @@ struct Spend {
+     std::vector<CTxOut> spent;
+ };
+ 
+-ScriptError Verify(const Spend& s, script_verify_flags flags)
++ScriptError Verify(const Spend& s, script_verify_flags flags, unsigned int in = 0)
+ {
+     PrecomputedTransactionData txdata;
+     txdata.Init(s.tx, std::vector<CTxOut>{s.spent});
+-    MutableTransactionSignatureChecker checker(&s.tx, 0, s.spent[0].nValue, txdata, MissingDataBehavior::ASSERT_FAIL);
++    MutableTransactionSignatureChecker checker(&s.tx, in, s.spent[in].nValue, txdata, MissingDataBehavior::ASSERT_FAIL);
+     ScriptError err{SCRIPT_ERR_UNKNOWN_ERROR};
+-    VerifyScript(s.tx.vin[0].scriptSig, s.spent[0].scriptPubKey, &s.tx.vin[0].scriptWitness, flags, checker, &err);
++    VerifyScript(s.tx.vin[in].scriptSig, s.spent[in].scriptPubKey, &s.tx.vin[in].scriptWitness, flags, checker, &err);
+     return err;
+ }
+ 
+@@ -194,7 +194,9 @@ BOOST_AUTO_TEST_CASE(pq_signature_is_required)
+     using Stack = std::vector<Bytes>;
+     // Leaves without any post-quantum signature.
+     check(CScript() << OP_TRUE, [](const auto&) { return Stack{}; }, SCRIPT_ERR_OK, SCRIPT_ERR_PQ_REQUIRED);
+-    check(CScript() << ecpk << OP_CHECKSIG, [&](const auto& sp) { return Stack{schnorr(sp)}; }, SCRIPT_ERR_OK, SCRIPT_ERR_PQ_REQUIRED);
++    check(CScript() << ecpk << OP_CHECKSIG, [&](const auto& sp) { return Stack{schnorr(sp)}; }, SCRIPT_ERR_OK, SCRIPT_ERR_TAPSCRIPT_VALIDATION_WEIGHT);
++    // The same with enough witness bytes to pay for the Schnorr check.
++    check(CScript() << OP_DROP << ecpk << OP_CHECKSIG, [&](const auto& sp) { return Stack{schnorr(sp), Bytes(500, 1)}; }, SCRIPT_ERR_OK, SCRIPT_ERR_PQ_REQUIRED);
+     check(CScript() << static_cast<opcodetype>(0xd6), [](const auto&) { return Stack{}; }, SCRIPT_ERR_OK, SCRIPT_ERR_PQ_REQUIRED);
+     // An empty or unexecuted check does not count, and OP_SUCCESSx next to one does not help.
+     check(CScript() << ml.pk << OP_CHECKMLSIG << OP_NOT, [](const auto&) { return Stack{{}}; }, SCRIPT_ERR_OK, SCRIPT_ERR_PQ_REQUIRED);
+@@ -243,7 +245,7 @@ BOOST_AUTO_TEST_CASE(bip360_construction_vectors)
+         return ComputeTapbranchHash(self(self, n[0]), self(self, n[1]));
+     };
+     for (const UniValue& v : root["test_vectors"].getValues()) {
+-        if (!v["expected"].exists("scriptPubKey")) continue; // construction errors of a wallet API
++        if (v["expected"].exists("error")) continue; // construction errors of a wallet API
+         const uint256 r{build(build, v["given"]["scriptTree"])};
+         BOOST_CHECK_MESSAGE(HexStr(CScript() << OP_2 << ToByteVector(r)) == v["expected"]["scriptPubKey"].get_str(), v["id"].get_str());
+         ++trees;
+@@ -256,17 +258,44 @@ BOOST_AUTO_TEST_CASE(bip360_spending_vectors)
+ {
+     UniValue root;
+     BOOST_REQUIRE(root.read(json_tests::bip360_p2mr_spending));
+-    const auto run = [](const UniValue& v) {
+-        const UniValue& g{v["given"]};
+-        Spend s;
+-        BOOST_REQUIRE(DecodeHexTx(s.tx, g["rawTx"].get_str()));
+-        const auto spk{ParseHex(g["utxoSpent"]["scriptPubKey"].get_str())};
+-        s.spent.emplace_back(g["utxoSpent"]["amountSats"].getInt<int64_t>(), CScript(spk.begin(), spk.end()));
+-        return Verify(s, PQ_FLAGS);
++    const auto output = [](const UniValue& u) {
++        const auto spk{ParseHex(u["scriptPubKey"].get_str())};
++        return CTxOut(u["amountSats"].getInt<int64_t>(), CScript(spk.begin(), spk.end()));
++    };
++    const std::map<std::string, ScriptError> errors{
++        {"invalid signature", SCRIPT_ERR_SCHNORR_SIG},
++        {"witness program mismatch", SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH},
++        {"invalid control byte", SCRIPT_ERR_P2MR_CONTROL_PARITY},
++        {"fewer than two witness elements", SCRIPT_ERR_P2MR_STACK_SIZE},
++        {"annex with fewer than two remaining witness elements", SCRIPT_ERR_P2MR_STACK_SIZE},
++        {"invalid control block size", SCRIPT_ERR_P2MR_WRONG_CONTROL_SIZE},
++        {"empty witness", SCRIPT_ERR_P2MR_STACK_SIZE},
++        {"invalid hash type", SCRIPT_ERR_SCHNORR_SIG_HASHTYPE},
++        {"missing signature", SCRIPT_ERR_INVALID_STACK_OPERATION},
+     };
+-    BOOST_REQUIRE(root["scriptPathSpending"].size() > 0 && root["invalidSpending"].size() > 0);
+-    for (const UniValue& v : root["scriptPathSpending"].getValues()) BOOST_CHECK_MESSAGE(run(v) == SCRIPT_ERR_OK, v.write().substr(0, 200));
+-    for (const UniValue& v : root["invalidSpending"].getValues()) BOOST_CHECK_MESSAGE(run(v) != SCRIPT_ERR_OK, v["id"].get_str());
++    size_t inputs{0};
++    for (const UniValue& v : root["scriptPathSpending"].getValues()) {
++        Spend s;
++        BOOST_REQUIRE(DecodeHexTx(s.tx, v["auxiliary"]["fullySignedTx"].get_str()));
++        for (const UniValue& u : v["given"]["utxosSpent"].getValues()) s.spent.push_back(output(u));
++        BOOST_REQUIRE_EQUAL(s.tx.vin.size(), s.spent.size());
++        for (unsigned int i = 0; i < s.tx.vin.size(); ++i, ++inputs) {
++            BOOST_CHECK_MESSAGE(Verify(s, PQ_FLAGS, i) == SCRIPT_ERR_OK, "input " << i);
++            // None of them has a post-quantum signature, so our chain must refuse every one.
++            // Those with a Schnorr signature are too short to pay for it and fail before the last check.
++            const ScriptError err{Verify(s, PQ_FLAGS | SCRIPT_VERIFY_PQ_REQUIRED, i)};
++            BOOST_CHECK_MESSAGE(err == SCRIPT_ERR_PQ_REQUIRED || err == SCRIPT_ERR_TAPSCRIPT_VALIDATION_WEIGHT, ScriptErrorString(err));
++        }
++    }
++    BOOST_CHECK_EQUAL(inputs, 12U);
++    BOOST_CHECK_EQUAL(root["invalidSpending"].size(), 11U);
++    for (const UniValue& v : root["invalidSpending"].getValues()) {
++        Spend s;
++        BOOST_REQUIRE(DecodeHexTx(s.tx, v["given"]["rawTx"].get_str()));
++        s.spent.push_back(output(v["given"]["utxoSpent"]));
++        const ScriptError err{Verify(s, PQ_FLAGS)};
++        BOOST_CHECK_MESSAGE(err == errors.at(v["expected"]["error"].get_str()), v["id"].get_str() << ": " << ScriptErrorString(err));
++    }
+ }
+ 
+ BOOST_AUTO_TEST_CASE(json_vectors)
+@@ -355,6 +384,42 @@ BOOST_AUTO_TEST_CASE(encoding_strictness_negative_vectors)
+     }
+ }
+ 
++// Limits that only the post-quantum chain has: 201 opcodes per script and 500 weight per Schnorr signature.
++BOOST_AUTO_TEST_CASE(pq_chain_script_cost_limits)
++{
++    const script_verify_flags chain{PQ_FLAGS | SCRIPT_VERIFY_PQ_REQUIRED};
++    PQKey key(PQScheme::MLDSA44);
++    for (const int ops : {201, 202}) {
++        for (const bool executed : {true, false}) {
++            CScript leaf;
++            const int fill{ops - (executed ? 1 : 3)}; // the rest is OP_CHECKMLSIG, OP_IF and OP_ENDIF
++            if (!executed) leaf << OP_0 << OP_IF;
++            for (int i = 0; i < fill; ++i) leaf << OP_NOP;
++            if (!executed) leaf << OP_ENDIF;
++            leaf << key.pk << OP_CHECKMLSIG;
++            P2MRSpend sp(leaf);
++            sp.SetStack({key.Sign(sp.Sighash(PQScheme::MLDSA44))});
++            BOOST_CHECK_EQUAL(sp.Run(), SCRIPT_ERR_OK);
++            BOOST_CHECK_EQUAL(sp.Run(chain), ops <= 201 ? SCRIPT_ERR_OK : SCRIPT_ERR_OP_COUNT);
++        }
++    }
++    const CKey ec{GenerateRandomKey()};
++    for (const int n : {7, 8}) {
++        CScript leaf;
++        leaf << ToByteVector(XOnlyPubKey{ec.GetPubKey()});
++        for (int i = 0; i < n; ++i) leaf << OP_2DUP << OP_CHECKSIGVERIFY;
++        leaf << OP_2DROP << key.pk << OP_CHECKMLSIG;
++        P2MRSpend sp(leaf);
++        Bytes ssig(64);
++        BOOST_REQUIRE(ec.SignSchnorr(P2MRSighash(sp.s, leaf, SIGHASH_DEFAULT, 0), ssig, nullptr, uint256{}));
++        sp.SetStack({key.Sign(sp.Sighash(PQScheme::MLDSA44)), ssig});
++        const int64_t budget = GetSerializeSize(sp.s.tx.vin[0].scriptWitness.stack) + VALIDATION_WEIGHT_OFFSET;
++        BOOST_REQUIRE_EQUAL(budget >= n * 500 + 150, n == 7);
++        BOOST_CHECK_EQUAL(sp.Run(), SCRIPT_ERR_OK);
++        BOOST_CHECK_EQUAL(sp.Run(chain), n == 7 ? SCRIPT_ERR_OK : SCRIPT_ERR_TAPSCRIPT_VALIDATION_WEIGHT);
++    }
++}
++
+ // elements > 520 bytes may not be duplicated or hashed in PQ leaves.
+ BOOST_AUTO_TEST_CASE(large_element_copy_and_hash_ban)
+ {
+@@ -569,6 +634,61 @@ BOOST_AUTO_TEST_CASE(p2mr_pq_worstcase_bench)
+         BOOST_TEST_MESSAGE(strprintf("BENCH %s n=%d witness=%u verify_us=%.1f checks_per_block=%.0f worst_block_s=%.3f ratio_vs_taproot=%.2f fair_weight=%.0f weight=%d old_rule_block_s=%.3f",
+             info.name, n, wit, per_verify_us, checks_per_block, block_s, block_s / taproot_block_s, 50.0 * per_verify_us / schnorr_us, info.validation_weight, old_block_s));
+     }
++    // Scripts that do no signature checks in the loop: tapscript has no opcode count limit, so
++    // copying and hashing 520-byte elements is bounded by block weight only.
++    PQKey key(PQScheme::MLDSA44);
++    const std::pair<std::string, std::vector<opcodetype>> LOOPS[] = {
++        {"DUP RIPEMD160 DROP", {OP_DUP, OP_RIPEMD160, OP_DROP}},
++        {"DUP SHA1 DROP", {OP_DUP, OP_SHA1, OP_DROP}},
++        {"DUP SHA256 DROP", {OP_DUP, OP_SHA256, OP_DROP}},
++        {"DUP HASH160 DROP", {OP_DUP, OP_HASH160, OP_DROP}},
++        {"DUP HASH256 DROP", {OP_DUP, OP_HASH256, OP_DROP}},
++        {"HASH256", {OP_HASH256}},
++        {"HASH160", {OP_HASH160}},
++        {"3DUP 2DROP DROP", {OP_3DUP, OP_2DROP, OP_DROP}},
++        {"DUP DROP", {OP_DUP, OP_DROP}},
++        {"2DUP EQUAL DROP", {OP_2DUP, OP_EQUAL, OP_DROP}},
++    };
++    // The same loops under the limits of the post-quantum chain: one input can hold 201 opcodes
++    // and must carry a post-quantum signature, so the attacker needs many inputs.
++    const auto chain_cost = [&](const std::string& name, const CScript& loop, int loops, std::vector<Bytes> rest, const CScript& end) {
++        CScript leaf;
++        for (int i = 0; i < loops; ++i) leaf.insert(leaf.end(), loop.begin(), loop.end());
++        leaf.insert(leaf.end(), end.begin(), end.end());
++        leaf << key.pk << OP_CHECKMLSIG;
++        P2MRSpend sp(leaf);
++        if (rest.size() == 1) { // a Schnorr signature and its key
++            Bytes ssig(64);
++            BOOST_REQUIRE(sk.SignSchnorr(P2MRSighash(sp.s, leaf, SIGHASH_DEFAULT, 0), ssig, nullptr, uint256{}));
++            rest.insert(rest.begin(), ssig);
++        }
++        rest.insert(rest.begin(), key.Sign(sp.Sighash(PQScheme::MLDSA44)));
++        sp.SetStack(rest);
++        const size_t wit = GetSerializeSize(sp.s.tx.vin[0].scriptWitness.stack) + 41 * 4; // and the outpoint
++        auto t1 = clock::now();
++        for (int i = 0; i < 300; ++i) BOOST_REQUIRE_EQUAL(sp.Run(PQ_FLAGS | SCRIPT_VERIFY_PQ_REQUIRED), SCRIPT_ERR_OK);
++        const double input_s = std::chrono::duration<double>(clock::now() - t1).count() / 300;
++        BOOST_TEST_MESSAGE(strprintf("BENCH pq-chain %s worst_block_s=%.3f", name, input_s * 4'000'000.0 / wit));
++    };
++    chain_cost("one ML-DSA signature", CScript(), 0, {}, CScript());
++    chain_cost("Schnorr x7", CScript() << OP_2DUP << OP_CHECKSIGVERIFY, 7, {ToByteVector(xpk)}, CScript() << OP_2DROP);
++    for (const auto& [name, ops] : LOOPS) {
++        CScript loop;
++        for (const opcodetype op : ops) loop << op;
++        chain_cost(name, loop, 198 / ops.size(), {Bytes(520, 1), Bytes(520, 1), Bytes(520, 1)}, CScript() << OP_2DROP << OP_DROP);
++    }
++    for (const auto& [name, ops] : LOOPS) {
++        CScript leaf;
++        while (leaf.size() < 400'000) for (const opcodetype op : ops) leaf << op;
++        leaf << OP_2DROP << OP_DROP << key.pk << OP_CHECKMLSIG;
++        P2MRSpend sp(leaf);
++        sp.SetStack({key.Sign(sp.Sighash(PQScheme::MLDSA44)), Bytes(520, 1), Bytes(520, 1), Bytes(520, 1)});
++        const size_t wit = GetSerializeSize(sp.s.tx.vin[0].scriptWitness.stack);
++        auto t1 = clock::now();
++        BOOST_REQUIRE_EQUAL(sp.Run(), SCRIPT_ERR_OK);
++        const double input_s = std::chrono::duration<double>(clock::now() - t1).count();
++        BOOST_TEST_MESSAGE(strprintf("BENCH script %s worst_block_s=%.3f", name, input_s * 4'000'000.0 / wit));
++    }
+ }
+ 
+ BOOST_AUTO_TEST_SUITE_END()
+diff --git a/src/test/transaction_tests.cpp b/src/test/transaction_tests.cpp
+index 916f565..e34b011 100644
+--- a/src/test/transaction_tests.cpp
++++ b/src/test/transaction_tests.cpp
+@@ -88,6 +88,15 @@ bool CheckTxScripts(const CTransaction& tx, const std::map<COutPoint, CScript>&
+     const std::map<COutPoint, int64_t>& map_prevout_values, script_verify_flags flags,
+     const PrecomputedTransactionData& txdata, const std::string& strTest, bool expect_valid)
+ {
++    // The vectors are Bitcoin transactions: none of them may be valid on a chain that needs a
++    // post-quantum signature in every spend. With that flag all of them would fail for that one
++    // reason, so the rest of the test runs without it.
++    if (flags & SCRIPT_VERIFY_PQ_REQUIRED) {
++        for (unsigned int i = 0; i < tx.vin.size(); ++i) {
++            BOOST_CHECK(!VerifyScript(tx.vin[i].scriptSig, map_prevout_scriptPubKeys.at(tx.vin[i].prevout), &tx.vin[i].scriptWitness, flags, TransactionSignatureChecker(&tx, i, 0, txdata, MissingDataBehavior::ASSERT_FAIL)));
++        }
++        flags &= ~SCRIPT_VERIFY_PQ_REQUIRED;
++    }
+     bool tx_valid = true;
+     ScriptError err = expect_valid ? SCRIPT_ERR_UNKNOWN_ERROR : SCRIPT_ERR_OK;
+     for (unsigned int i = 0; i < tx.vin.size() && tx_valid; ++i) {
+diff --git a/src/test/txvalidationcache_tests.cpp b/src/test/txvalidationcache_tests.cpp
+index 9ea39c9..d7198c8 100644
+--- a/src/test/txvalidationcache_tests.cpp
++++ b/src/test/txvalidationcache_tests.cpp
+@@ -125,6 +125,8 @@ static void ValidateCheckInputsForAllFlags(const CTransaction &tx, script_verify
+     PrecomputedTransactionData txdata;
+ 
+     FastRandomContext insecure_rand(true);
++    // No transaction here has a post-quantum signature.
++    failing_flags |= SCRIPT_VERIFY_PQ_REQUIRED;
+ 
+     for (int count = 0; count < 10000; ++count) {
+         TxValidationState state;
+-- 
+2.43.0
+

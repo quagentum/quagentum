@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Mon, 28 Dec 2026 14:24:14 +0000
+Subject: [PATCH 40/46] doc: INSTALL link relative to the node folder
+
+The node lives in a subfolder of the Quagentum repository, so /doc pointed at the wrong place.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ INSTALL.md | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/INSTALL.md b/INSTALL.md
+index 013a099..cfc1347 100644
+--- a/INSTALL.md
++++ b/INSTALL.md
+@@ -1 +1 @@
+-See [doc/build-\*.md](/doc)
++See [doc/build-\*.md](doc/)
+-- 
+2.43.0
+

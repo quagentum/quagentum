@@ -1,0 +1,6 @@
+# 번역 원본 갱신 이미지 — 화면 지갑 빌드 이미지(quagentum-gui:1)에 GNU gettext(xgettext)만 더한다.
+# 노드 쪽 문구(bitcoinstrings.cpp)를 뽑는 upstream 절차(share/qt/translate.cmake)가 xgettext 를 쓴다.
+# 빌드 이미지 자체는 건드리지 않는다 — 문구 갱신만 이 이미지로 하고, 빌드·시험은 그대로 quagentum-gui:1.
+FROM quagentum-gui:1
+RUN apt-get update && apt-get install -y --no-install-recommends gettext \
+ && rm -rf /var/lib/apt/lists/*

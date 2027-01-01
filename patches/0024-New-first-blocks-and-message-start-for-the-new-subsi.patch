@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Sat, 19 Dec 2026 08:12:42 +0000
+Subject: [PATCH 24/46] New first blocks and message start for the new subsidy
+ rule; allow a first block with a future start time
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kernel/chainparams.cpp     | 12 ++++++------
+ src/node/chainstate.cpp        |  3 ++-
+ src/test/lab_tests.cpp         |  2 +-
+ src/test/transaction_tests.cpp | 15 +++++++++++++++
+ src/validation.h               |  3 +--
+ 5 files changed, 25 insertions(+), 10 deletions(-)
+
+diff --git a/src/kernel/chainparams.cpp b/src/kernel/chainparams.cpp
+index 53964ba..955f521 100644
+--- a/src/kernel/chainparams.cpp
++++ b/src/kernel/chainparams.cpp
+@@ -712,7 +712,7 @@ public:
+ 
+         // At most 100,000,000 coins. One coin for 72,000,000 hashes at the start (10,000 H/s for two
+         // hours), and less and less as coins are issued. The cap per block makes the first half take
+-        // a year (262,800 blocks) or longer. labreg: 5 coins per hash and a supply that runs low soon.
++        // at least 262,800 blocks (about a year). labreg: 5 coins per hash and a supply that runs low soon.
+         consensus.nMaxSupply = (fast ? 10'000 : 100'000'000) * COIN;
+         consensus.nMaxBlockSubsidy = fast ? 20 * COIN : 26'375'428'708;
+         consensus.nSubsidyUnit = fast ? 5 * COIN : COIN;
+@@ -774,7 +774,9 @@ public:
+         consensus.nMinimumChainWork = uint256{};
+         consensus.defaultAssumeValid = uint256{};
+ 
+-        pchMessageStart[0] = fast ? 0xda : 0xd9;
++        // New first blocks and message start bytes whenever the rules change: a node must refuse the
++        // data and the peers of the older rules instead of carrying on from blocks they allowed.
++        pchMessageStart[0] = fast ? 0xdc : 0xdb;
+         pchMessageStart[1] = 0xa3;
+         pchMessageStart[2] = 0xc1;
+         pchMessageStart[3] = 0xe9;
+@@ -785,13 +787,11 @@ public:
+ 
+         // Nothing is created before block 1: the genesis output is worth 0 and unspendable.
+         const uint32_t genesis_bits{fast ? 0x207fffffU : 0x1f400000U};
+-        // lab keeps its first block until a machine that may mine makes a new one; its message
+-        // start bytes, port and address prefix already differ from the chain without P2MR.
+-        genesis = CreateGenesisBlock(fast ? "coinlab quantum-safe test 16/Dec/2026" : "coinlab private test 15/Dec/2026 BTC 980269 ba15daa284a7121529dc32f3", CScript() << OP_RETURN, 1797331402, fast ? 1 : 143, genesis_bits, 4, 0);
++        genesis = CreateGenesisBlock("coinlab emission test 19/Dec/2026", CScript() << OP_RETURN, 1797331402, fast ? 0 : 1904, genesis_bits, 4, 0);
+         consensus.hashGenesisBlock = genesis.GetHash();
+         consensus.nAsertAnchorTime = genesis.GetBlockTime();
+         consensus.nAsertAnchorBits = genesis.nBits;
+-        assert(consensus.hashGenesisBlock == (fast ? uint256{"10d44bee03af6439bcc264047af26ccc2e91873d4bc557e60b8b63abca5dd142"} : uint256{"d091bc3cad6e7cab2006bddcf1516cac853286d786ea839b8d3292f72ced3625"}));
++        assert(consensus.hashGenesisBlock == (fast ? uint256{"89d230edfe01d1e26b2bc6ab9a606eda6b057de3e240606dbd10ed78bd013362"} : uint256{"9ca8e55ddb270056efd39a3b3d2e76b154022e48e8178b7955ac595f6c981e91"}));
+ 
+         vFixedSeeds.clear();
+         vSeeds.clear();
+diff --git a/src/node/chainstate.cpp b/src/node/chainstate.cpp
+index dcd0b1d..a02cb27 100644
+--- a/src/node/chainstate.cpp
++++ b/src/node/chainstate.cpp
+@@ -248,7 +248,8 @@ ChainstateLoadResult VerifyLoadedChainstate(ChainstateManager& chainman, const C
+     for (auto& chainstate : chainman.m_chainstates) {
+         if (!is_coinsview_empty(*chainstate)) {
+             const CBlockIndex* tip = chainstate->m_chain.Tip();
+-            if (tip && tip->nTime > GetTime() + chainman.GetConsensus().nMaxFutureBlockTime) {
++            // The first block may carry the announced start time, which can still be ahead.
++            if (tip && tip->nHeight > 0 && tip->nTime > GetTime() + chainman.GetConsensus().nMaxFutureBlockTime) {
+                 return {ChainstateLoadStatus::FAILURE, _("The block database contains a block which appears to be from the future. "
+                                                          "This may be due to your computer's date and time being set incorrectly. "
+                                                          "Only rebuild the block database if you are sure that your computer's date and time are correct")};
+diff --git a/src/test/lab_tests.cpp b/src/test/lab_tests.cpp
+index 5370b57..73e465b 100644
+--- a/src/test/lab_tests.cpp
++++ b/src/test/lab_tests.cpp
+@@ -201,7 +201,7 @@ BOOST_AUTO_TEST_CASE(genesis_proof)
+     }
+     // Same value as tools/genesis.py, which does not use any node code.
+     const auto lab{CChainParams::Lab(false)};
+-    BOOST_CHECK_EQUAL(rxpow::Hash(lab->GenesisBlock(), uint256::ZERO).GetHex(), "0006b82c99438b3440a825d2d77b3c8e2c4d6e72da48f44ecbeb9cc167fc2588");
++    BOOST_CHECK_EQUAL(rxpow::Hash(lab->GenesisBlock(), uint256::ZERO).GetHex(), "000408378ad01c4910b1ed6bbcfea64c65d412c1b3b5584193fd6e3863968f7b");
+ }
+ 
+ BOOST_AUTO_TEST_CASE(check_rejects_and_caches)
+diff --git a/src/test/transaction_tests.cpp b/src/test/transaction_tests.cpp
+index ac8fc36..299260b 100644
+--- a/src/test/transaction_tests.cpp
++++ b/src/test/transaction_tests.cpp
+@@ -1167,6 +1167,21 @@ BOOST_AUTO_TEST_CASE(checktxinputs_invalid_transactions_test)
+                   TxValidationResult::TX_PREMATURE_SPEND, /*expected_reason=*/"bad-txns-premature-spend-of-coinbase");
+ }
+ 
++BOOST_AUTO_TEST_CASE(output_value_limit)
++{
++    CMutableTransaction mtx;
++    mtx.vin.emplace_back(Txid::FromUint256(uint256::ONE), 0);
++    for (const auto& [value, ok] : {std::pair{MAX_MONEY, true}, std::pair{MAX_MONEY + 1, false}}) {
++        mtx.vout.assign(1, CTxOut{value, CScript() << OP_TRUE});
++        TxValidationState state;
++        BOOST_CHECK_EQUAL(CheckTransaction(CTransaction{mtx}, state), ok);
++    }
++    mtx.vout.assign(2, CTxOut{MAX_MONEY / 2 + 1, CScript() << OP_TRUE});
++    TxValidationState state;
++    BOOST_CHECK(!CheckTransaction(CTransaction{mtx}, state));
++    BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-txns-txouttotal-toolarge");
++}
++
+ BOOST_AUTO_TEST_CASE(getvalueout_out_of_range_throws)
+ {
+     CMutableTransaction mtx;
+diff --git a/src/validation.h b/src/validation.h
+index 7bc614f..d5f8055 100644
+--- a/src/validation.h
++++ b/src/validation.h
+@@ -101,10 +101,9 @@ extern const std::vector<std::string> CHECKLEVEL_DOC;
+ 
+ CAmount GetBlockSubsidy(int nHeight, const Consensus::Params& consensusParams);
+ 
+-/** Outputs the coinbase at this height must contain (empty on chains without founding outputs). */
+ /** Subsidy of the block after prev with target nBits, under either subsidy rule. */
+ CAmount GetNextBlockSubsidy(const CBlockIndex* prev, uint32_t nBits, const Consensus::Params& consensusParams);
+-/** Outputs that the coinbase must contain, given the subsidy of the block. */
++/** Outputs that the coinbase at this height must contain, given the subsidy of the block (empty on chains without founding outputs). */
+ std::vector<CTxOut> GetFoundingOutputs(int nHeight, CAmount subsidy, const Consensus::Params& consensusParams);
+ 
+ bool FatalError(kernel::Notifications& notifications, BlockValidationState& state, const bilingual_str& message);
+-- 
+2.43.0
+

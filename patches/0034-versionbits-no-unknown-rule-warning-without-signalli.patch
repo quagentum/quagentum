@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Sun, 27 Dec 2026 04:33:10 +0000
+Subject: [PATCH 34/46] versionbits: no unknown-rule warning without signalling
+ on labreg
+
+Quagentum retargets every block (RandomX with ASERT), so
+DifficultyAdjustmentInterval() is 1. On labreg, the one Quagentum chain
+that counts as a test chain, the warning checker took that as its
+signalling window and 75% of it as the threshold: 0. Every unknown version
+bit looked activated and the node and GUI showed "Unknown new rules
+activated (versionbit 0)" from the first blocks on. A RandomX chain has no
+retarget period to borrow, so it keeps the BIP9 default 2016/1815; other
+test chains (regtest, testnets) are unchanged.
+
+qgtm_tests/unknown_rule_warning_needs_signalling checks that no warning
+fires without signalling on every Quagentum chain and, as a positive
+control, that a real 75%+ signal on bit 3 is still reported.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/test/qgtm_tests.cpp | 35 +++++++++++++++++++++++++++++++++++
+ src/versionbits.cpp     |  6 +++++-
+ 2 files changed, 40 insertions(+), 1 deletion(-)
+
+diff --git a/src/test/qgtm_tests.cpp b/src/test/qgtm_tests.cpp
+index 043ea51..f405654 100644
+--- a/src/test/qgtm_tests.cpp
++++ b/src/test/qgtm_tests.cpp
+@@ -11,6 +11,8 @@
+ #include <test/util/setup_common.h>
+ #include <util/chaintype.h>
+ #include <util/strencodings.h>
++#include <chain.h>
++#include <versionbits.h>
+ #include <chainparamsbase.h>
+ 
+ #include <boost/test/unit_test.hpp>
+@@ -191,4 +193,37 @@ BOOST_AUTO_TEST_CASE(asert_launch_difficulty)
+     BOOST_CHECK_EQUAL(AsertNextWork(2880, launch + 4 * 86400, c), c.nAsertAnchorBits);
+ }
+ 
++// The "unknown new rules" warning must not fire without signalling. Quagentum retargets every block, so the
++// retarget interval is 1 and 75% of it was a threshold of 0: every unknown bit looked activated on labreg (the
++// only Quagentum chain that counts as a test chain) from the first blocks on. Positive control: real signalling still raises it (only bits
++// 0..VERSIONBITS_NUM_BITS-1 are watched, so the control uses bit 3).
++BOOST_AUTO_TEST_CASE(unknown_rule_warning_needs_signalling)
++{
++    const auto run = [](const CChainParams& params, int blocks, int32_t version) {
++        std::vector<CBlockIndex> chain(blocks);
++        for (int h = 0; h < blocks; ++h) {
++            chain[h].nHeight = h;
++            chain[h].nTime = 1797331402 + 120 * h;
++            chain[h].nVersion = version;
++            chain[h].pprev = h ? &chain[h - 1] : nullptr;
++            chain[h].BuildSkip();
++        }
++        VersionBitsCache cache;
++        return cache.CheckUnknownActivations(&chain.back(), params);
++    };
++    {
++        const auto r{Make(ChainType::REGTEST)};
++        const auto sig{run(*r, 3 * 144, VERSIONBITS_TOP_BITS | (1 << 3))};
++        BOOST_CHECK_MESSAGE(sig.size() == 1, "regtest harness control: " << sig.size());
++    }
++    for (const ChainType t : QUAGENTUM) {
++        const auto p{Make(t)};
++        BOOST_CHECK_MESSAGE(run(*p, 300, VERSIONBITS_TOP_BITS).empty(), ChainTypeToString(t) << ": warning without any signalling");
++        const auto sig{run(*p, 3 * 2016, VERSIONBITS_TOP_BITS | (1 << 3))};
++        std::string got;
++        for (const auto& [bit, active] : sig) got += strprintf(" %d%s", bit, active ? "A" : "L");
++        BOOST_CHECK_MESSAGE(sig.size() == 1 && sig.front().first == 3, ChainTypeToString(t) << ": real signalling on bit 3 not reported alone, got:" << got);
++    }
++}
++
+ BOOST_AUTO_TEST_SUITE_END()
+diff --git a/src/versionbits.cpp b/src/versionbits.cpp
+index e282d21..5490980 100644
+--- a/src/versionbits.cpp
++++ b/src/versionbits.cpp
+@@ -309,7 +309,11 @@ public:
+     explicit WarningBitsConditionChecker(const CChainParams& chainparams, std::array<ThresholdConditionCache, Consensus::MAX_VERSION_BITS_DEPLOYMENTS>& caches, int bit)
+     : m_params{chainparams.GetConsensus()}, m_caches{caches}, m_bit(bit)
+     {
+-        if (chainparams.IsTestChain()) {
++        // A RandomX chain retargets every block (ASERT): DifficultyAdjustmentInterval() is 1 and is not a signalling
++        // window: 75% of it is a threshold of 0, so every unknown bit would look activated with no signalling at all
++        // (labreg, the one Quagentum chain that counts as a test chain, showed "versionbit 0" from its first blocks).
++        // Such chains have no retarget period to borrow, so they keep the BIP9 default 2016/1815.
++        if (chainparams.IsTestChain() && !chainparams.GetConsensus().fPowRandomX) {
+             period = chainparams.GetConsensus().DifficultyAdjustmentInterval();
+             threshold = period * 3 / 4; // 75% for test nets per BIP9 suggestion
+         }
+-- 
+2.43.0
+

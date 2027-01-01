@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Tue, 29 Dec 2026 13:26:44 +0000
+Subject: [PATCH 45/46] test: lab genesis proof-of-work value for the new salt
+ and founding text
+
+The expected RandomX hash of the lab genesis header is recomputed with
+tools/genesis.py, which shares no code with the node.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/test/lab_tests.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/test/lab_tests.cpp b/src/test/lab_tests.cpp
+index 206ed1b..d99d3a6 100644
+--- a/src/test/lab_tests.cpp
++++ b/src/test/lab_tests.cpp
+@@ -201,7 +201,7 @@ BOOST_AUTO_TEST_CASE(genesis_proof)
+     }
+     // Same value as tools/genesis.py, which does not use any node code.
+     const auto lab{CChainParams::Lab(false)};
+-    BOOST_CHECK_EQUAL(rxpow::Hash(lab->GenesisBlock(), uint256::ZERO).GetHex(), "000408378ad01c4910b1ed6bbcfea64c65d412c1b3b5584193fd6e3863968f7b");
++    BOOST_CHECK_EQUAL(rxpow::Hash(lab->GenesisBlock(), uint256::ZERO).GetHex(), "000f469c07486f05018901247f8119080e95c5df52ac3c353557e765f975b2a3");
+ }
+ 
+ BOOST_AUTO_TEST_CASE(check_rejects_and_caches)
+-- 
+2.43.0
+

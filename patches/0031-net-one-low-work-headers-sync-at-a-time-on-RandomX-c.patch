@@ -1,0 +1,228 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Thu, 24 Dec 2026 09:31:49 +0000
+Subject: [PATCH 31/46] net: one low-work headers sync at a time on RandomX
+ chains
+
+On RandomX chains a low-work headers presync costs one RandomX hash per
+64 headers. Upstream lets every peer run its own presync at once, so N
+peers pushing low-work headers multiply that cost by N (measured: 6 at
+once). Now only one runs at a time:
+
+- a peer takes the slot when it is free, when the holder has made no
+  progress for 10 s, or when it is the peer we chose for initial headers
+  sync (fSyncStarted) and the holder is not;
+- other peers' low-work headers are ignored (not held against them) and
+  a displaced peer's sync state is dropped;
+- the slot is released on completion, failure, empty-headers reset and
+  disconnect.
+
+Also report presync progress against the minimum chain work in use
+(-minimumchainwork), not the chain's built-in default, which is zero on
+the Quagentum chains and silenced the progress log entirely.
+
+Test: tests/headersync_test.py (6 concurrent pushers, a stalled holder,
+our chosen sync peer taking over from a slow unchosen one).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/net_processing.cpp | 81 +++++++++++++++++++++++++++++++++++-------
+ src/validation.cpp     |  4 ++-
+ 2 files changed, 72 insertions(+), 13 deletions(-)
+
+diff --git a/src/net_processing.cpp b/src/net_processing.cpp
+index 243cb51..a332178 100644
+--- a/src/net_processing.cpp
++++ b/src/net_processing.cpp
+@@ -102,6 +102,10 @@ static constexpr auto HEADERS_DOWNLOAD_TIMEOUT_PER_HEADER = 1ms;
+ static constexpr auto HEADERS_DOWNLOAD_TIMEOUT_PER_HEADER_RX = 200ms;
+ /** Headers per message on RandomX chains, so that checking one message takes seconds, not minutes. */
+ static constexpr uint32_t MAX_HEADERS_RESULTS_RX = 400;
++/** On RandomX chains a low-work headers sync costs one RandomX hash per HeadersSyncState::POW_SAMPLE_RATE headers,
++ *  so peers pushing low-work headers at the same time multiply that cost. Only one such sync runs at a time; another
++ *  peer may take over once the running one has gone this long without delivering its next headers. */
++static constexpr auto LOW_WORK_SYNC_STALL_RX = 10s;
+ /** How long to wait for a peer to respond to a getheaders request */
+ static constexpr auto HEADERS_RESPONSE_TIME{2min};
+ /** Protect at least this many outbound peers from disconnection due to slow/
+@@ -692,7 +696,7 @@ private:
+      *              acceptance by the caller).
+      */
+     bool IsContinuationOfLowWorkHeadersSync(Peer& peer, CNode& pfrom,
+-            std::vector<CBlockHeader>& headers)
++            std::vector<CBlockHeader>& headers, bool sync_peer)
+         EXCLUSIVE_LOCKS_REQUIRED(peer.m_headers_sync_mutex, !m_headers_presync_mutex, g_msgproc_mutex);
+     /** Check work on a headers chain to be processed, and if insufficient,
+      * initiate our anti-DoS headers sync mechanism.
+@@ -707,7 +711,7 @@ private:
+      */
+     bool TryLowWorkHeadersSync(Peer& peer, CNode& pfrom,
+                                const CBlockIndex& chain_start_header,
+-                               std::vector<CBlockHeader>& headers)
++                               std::vector<CBlockHeader>& headers, bool sync_peer)
+         EXCLUSIVE_LOCKS_REQUIRED(!peer.m_headers_sync_mutex, !m_peer_mutex, !m_headers_presync_mutex, g_msgproc_mutex);
+ 
+     /** Return true if the given header is an ancestor of
+@@ -893,6 +897,19 @@ private:
+     NodeId m_headers_presync_bestpeer GUARDED_BY(m_headers_presync_mutex) {-1};
+     /** The m_headers_presync_stats improved, and needs signalling. */
+     std::atomic_bool m_headers_presync_should_signal{false};
++    /** RandomX chains: the one peer whose low-work headers sync may run (-1: none), and when it last made progress. */
++    NodeId m_low_work_sync_peer GUARDED_BY(m_headers_presync_mutex) {-1};
++    MockableSteadyClock::time_point m_low_work_sync_progress GUARDED_BY(m_headers_presync_mutex) {};
++    /** Whether m_low_work_sync_peer is the peer we chose for initial headers sync (CNodeState::fSyncStarted). */
++    bool m_low_work_sync_chosen GUARDED_BY(m_headers_presync_mutex) {false};
++    /** RandomX chains: may this peer run a low-work headers sync now? It takes the slot when the slot is free, when
++     *  the holder has stalled, or when it is the peer we chose for initial headers sync and the holder is not —
++     *  so a peer pushing unrequested headers can never keep our own sync waiting. */
++    bool TakeLowWorkSyncSlot(NodeId peer, bool sync_peer) EXCLUSIVE_LOCKS_REQUIRED(m_headers_presync_mutex);
++    void ReleaseLowWorkSyncSlot(NodeId peer) EXCLUSIVE_LOCKS_REQUIRED(m_headers_presync_mutex)
++    {
++        if (m_low_work_sync_peer == peer) m_low_work_sync_peer = -1;
++    }
+ 
+     /** Height of the highest block announced using BIP 152 high-bandwidth mode. */
+     int m_highest_fast_announce GUARDED_BY(::cs_main){0};
+@@ -1749,6 +1766,7 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
+     {
+         LOCK(m_headers_presync_mutex);
+         m_headers_presync_stats.erase(nodeid);
++        ReleaseLowWorkSyncSlot(nodeid);
+     }
+     if (node.IsPrivateBroadcastConn() &&
+         !m_tx_for_private_broadcast.DidNodeConfirmReception(nodeid) &&
+@@ -2703,10 +2721,39 @@ bool PeerManagerImpl::CheckHeadersAreContinuous(const std::vector<CBlockHeader>&
+     return true;
+ }
+ 
+-bool PeerManagerImpl::IsContinuationOfLowWorkHeadersSync(Peer& peer, CNode& pfrom, std::vector<CBlockHeader>& headers)
++bool PeerManagerImpl::TakeLowWorkSyncSlot(NodeId peer, bool sync_peer)
+ {
++    const auto now{MockableSteadyClock::now()};
++    const bool is_free{m_low_work_sync_peer == -1 || m_low_work_sync_peer == peer};
++    const bool stalled{now - m_low_work_sync_progress >= LOW_WORK_SYNC_STALL_RX};
++    if (!is_free && !stalled && !(sync_peer && !m_low_work_sync_chosen)) return false;
++    if (!is_free) {
++        LogDebug(BCLog::NET, "Low-work headers sync: peer=%d takes over from peer=%d (%s)\n", peer, m_low_work_sync_peer,
++                 stalled ? "stalled" : "not our chosen sync peer");
++    }
++    m_low_work_sync_peer = peer;
++    m_low_work_sync_chosen = sync_peer;
++    m_low_work_sync_progress = now;
++    return true;
++}
++
++bool PeerManagerImpl::IsContinuationOfLowWorkHeadersSync(Peer& peer, CNode& pfrom, std::vector<CBlockHeader>& headers, bool sync_peer)
++{
++    if (peer.m_headers_sync && m_chainparams.GetConsensus().fPowRandomX && !WITH_LOCK(m_headers_presync_mutex, return TakeLowWorkSyncSlot(pfrom.GetId(), sync_peer))) {
++        // Another peer took this sync over while this one stalled. Drop it without checking these headers.
++        LogDebug(BCLog::NET, "Low-work headers sync with peer=%d dropped: another peer's sync is running\n", pfrom.GetId());
++        peer.m_headers_sync.reset(nullptr);
++        WITH_LOCK(m_headers_presync_mutex, m_headers_presync_stats.erase(pfrom.GetId()));
++        headers = {};
++        return true;
++    }
+     if (peer.m_headers_sync) {
+         auto result = peer.m_headers_sync->ProcessNextHeaders(headers, headers.size() == m_opts.max_headers_result);
++        // Checking these headers may itself take seconds (RandomX); count it as progress, not as a stall.
++        if (m_chainparams.GetConsensus().fPowRandomX) {
++            LOCK(m_headers_presync_mutex);
++            if (m_low_work_sync_peer == pfrom.GetId()) m_low_work_sync_progress = MockableSteadyClock::now();
++        }
+         // If it is a valid continuation, we should treat the existing getheaders request as responded to.
+         if (result.success) peer.m_last_getheaders_timestamp = {};
+         if (result.invalid_pow) Misbehaving(peer, "header with invalid proof of work");
+@@ -2734,6 +2781,7 @@ bool PeerManagerImpl::IsContinuationOfLowWorkHeadersSync(Peer& peer, CNode& pfro
+             // by the next peer that triggers the else{} branch below.
+             LOCK(m_headers_presync_mutex);
+             m_headers_presync_stats.erase(pfrom.GetId());
++            ReleaseLowWorkSyncSlot(pfrom.GetId());
+         } else {
+             // Build statistics for this peer's sync.
+             HeadersPresyncStats stats;
+@@ -2786,7 +2834,7 @@ bool PeerManagerImpl::IsContinuationOfLowWorkHeadersSync(Peer& peer, CNode& pfro
+     return false;
+ }
+ 
+-bool PeerManagerImpl::TryLowWorkHeadersSync(Peer& peer, CNode& pfrom, const CBlockIndex& chain_start_header, std::vector<CBlockHeader>& headers)
++bool PeerManagerImpl::TryLowWorkHeadersSync(Peer& peer, CNode& pfrom, const CBlockIndex& chain_start_header, std::vector<CBlockHeader>& headers, bool sync_peer)
+ {
+     // Calculate the claimed total work on this chain.
+     arith_uint256 total_work = chain_start_header.nChainWork + CalculateClaimedHeadersWork(headers);
+@@ -2812,13 +2860,18 @@ bool PeerManagerImpl::TryLowWorkHeadersSync(Peer& peer, CNode& pfrom, const CBlo
+             // of headers is known, some header in this set must be new, so
+             // advancing to the first unknown header would be a small effect.
+             LOCK(peer.m_headers_sync_mutex);
+-            peer.m_headers_sync.reset(new HeadersSyncState(peer.m_id, m_chainparams.GetConsensus(),
+-                m_chainparams.HeadersSync(), chain_start_header, minimum_chain_work));
++            if (m_chainparams.GetConsensus().fPowRandomX && !WITH_LOCK(m_headers_presync_mutex, return TakeLowWorkSyncSlot(pfrom.GetId(), sync_peer))) {
++                // RandomX chains: one low-work sync at a time. This peer's headers are ignored, not held against it.
++                LogDebug(BCLog::NET, "Low-work headers sync with peer=%d deferred: another peer's sync is running\n", pfrom.GetId());
++            } else {
++                peer.m_headers_sync.reset(new HeadersSyncState(peer.m_id, m_chainparams.GetConsensus(),
++                    m_chainparams.HeadersSync(), chain_start_header, minimum_chain_work));
+ 
+-            // Now a HeadersSyncState object for tracking this synchronization
+-            // is created, process the headers using it as normal. Failures are
+-            // handled inside of IsContinuationOfLowWorkHeadersSync.
+-            (void)IsContinuationOfLowWorkHeadersSync(peer, pfrom, headers);
++                // Now a HeadersSyncState object for tracking this synchronization
++                // is created, process the headers using it as normal. Failures are
++                // handled inside of IsContinuationOfLowWorkHeadersSync.
++                (void)IsContinuationOfLowWorkHeadersSync(peer, pfrom, headers, sync_peer);
++            }
+         } else {
+             LogDebug(BCLog::NET, "Ignoring low-work chain (height=%u) from peer=%d\n", chain_start_header.nHeight + headers.size(), pfrom.GetId());
+         }
+@@ -2995,6 +3048,7 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, Peer& peer,
+             peer.m_headers_sync.reset(nullptr);
+             LOCK(m_headers_presync_mutex);
+             m_headers_presync_stats.erase(pfrom.GetId());
++            ReleaseLowWorkSyncSlot(pfrom.GetId());
+         }
+         // A headers message with no headers cannot be an announcement, so assume
+         // it is a response to our last getheaders request, if there is one.
+@@ -3023,12 +3077,15 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, Peer& peer,
+     // REDOWNLOAD) can be validated without further anti-DoS checks.
+     bool already_validated_work = false;
+ 
++    // Whether we chose this peer for initial headers sync; such a peer may take the low-work sync slot (RandomX chains).
++    const bool sync_peer{WITH_LOCK(::cs_main, const CNodeState* state{State(pfrom.GetId())}; return state && state->fSyncStarted)};
++
+     // If we're in the middle of headers sync, let it do its magic.
+     bool have_headers_sync = false;
+     {
+         LOCK(peer.m_headers_sync_mutex);
+ 
+-        already_validated_work = IsContinuationOfLowWorkHeadersSync(peer, pfrom, headers);
++        already_validated_work = IsContinuationOfLowWorkHeadersSync(peer, pfrom, headers, sync_peer);
+ 
+         // The headers we passed in may have been:
+         // - untouched, perhaps if no headers-sync was in progress, or some
+@@ -3086,7 +3143,7 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, Peer& peer,
+     // Do anti-DoS checks to determine if we should process or store for later
+     // processing.
+     if (!already_validated_work && TryLowWorkHeadersSync(peer, pfrom,
+-                                                         *chain_start_header, headers)) {
++                                                         *chain_start_header, headers, sync_peer)) {
+         // If we successfully started a low-work headers sync, then there
+         // should be no headers to process any further.
+         Assume(headers.empty());
+diff --git a/src/validation.cpp b/src/validation.cpp
+index 9188ad3..89d42f3 100644
+--- a/src/validation.cpp
++++ b/src/validation.cpp
+@@ -4428,7 +4428,9 @@ void ChainstateManager::ReportHeadersPresync(int64_t height, int64_t timestamp)
+         // Don't report headers presync progress if we already have a post-minchainwork header chain.
+         // This means we lose reporting for potentially legitimate, but unlikely, deep reorgs, but
+         // prevent attackers that spam low-work headers from filling our logs.
+-        if (m_best_header->nChainWork >= UintToArith256(GetConsensus().nMinimumChainWork)) return;
++        // Compare with the minimum chain work actually in use (-minimumchainwork), not the chain's built-in default:
++        // with the built-in value (zero on the Quagentum chains) this returned early and presync progress was never shown.
++        if (m_best_header->nChainWork >= MinimumChainWork()) return;
+         // Rate limit headers presync updates to 4 per second, as these are not subject to DoS
+         // protection.
+         auto now = MockableSteadyClock::now();
+-- 
+2.43.0
+

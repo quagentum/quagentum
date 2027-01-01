@@ -1,0 +1,144 @@
+diff -ru a/interface_bitcoin_cli.py b/interface_bitcoin_cli.py
+--- a/interface_bitcoin_cli.py
++++ b/interface_bitcoin_cli.py
+@@ -249,7 +249,7 @@
+             wallet_info = self.nodes[0].getwalletinfo()
+             assert_equal(int(cli_get_info['Keypool size']), wallet_info['keypoolsize'])
+             assert_equal(int(cli_get_info['Unlocked until']), wallet_info['unlocked_until'])
+-            assert_equal(Decimal(cli_get_info['Min tx relay fee rate (BTC/kvB)']), network_info['relayfee'])
++            assert_equal(Decimal(cli_get_info['Min tx relay fee rate (QGTM/kvB)']), network_info['relayfee'])
+             assert_equal(self.nodes[0].cli.getwalletinfo(), wallet_info)
+ 
+             # Setup to test -getinfo, -generate, and -rpcwallet= with multiple wallets.
+diff -ru a/mempool_accept.py b/mempool_accept.py
+--- a/mempool_accept.py
++++ b/mempool_accept.py
+@@ -110,7 +110,7 @@
+         self.generate(node, 1)
+         self.mempool_size = 0
+         # Also check feerate. 1BTC/kvB fails
+-        assert_raises_rpc_error(-8, "Fee rates larger than or equal to 1BTC/kvB are not accepted", lambda: self.check_mempool_result(
++        assert_raises_rpc_error(-8, "Fee rates larger than or equal to 1QGTM/kvB are not accepted", lambda: self.check_mempool_result(
+             result_expected=None,
+             rawtxs=[raw_tx_in_block],
+             maxfeerate=1,
+diff -ru a/rpc_invalid_address_message.py b/rpc_invalid_address_message.py
+--- a/rpc_invalid_address_message.py
++++ b/rpc_invalid_address_message.py
+@@ -100,7 +100,7 @@
+ 
+         if not self.options.usecli:
+             # Missing arg returns the help text
+-            assert_raises_rpc_error(-1, "Return information about the given bitcoin address.", node.validateaddress)
++            assert_raises_rpc_error(-1, "Return information about the given Quagentum address.", node.validateaddress)
+             # Explicit None is not allowed for required parameters
+             assert_raises_rpc_error(-3, "JSON value of type null is not of expected type string", node.validateaddress, None)
+ 
+diff -ru a/rpc_psbt.py b/rpc_psbt.py
+--- a/rpc_psbt.py
++++ b/rpc_psbt.py
+@@ -606,7 +606,7 @@
+                 self.nodes[1].walletcreatefundedpsbt, inputs, outputs, 0, {"fee_rate": invalid_value, "add_inputs": True})
+ 
+         self.log.info("- raises RPC error if both feeRate and fee_rate are passed")
+-        assert_raises_rpc_error(-8, "Cannot specify both fee_rate (sat/vB) and feeRate (BTC/kvB)",
++        assert_raises_rpc_error(-8, "Cannot specify both fee_rate (sat/vB) and feeRate (QGTM/kvB)",
+             self.nodes[1].walletcreatefundedpsbt, inputs, outputs, 0, {"fee_rate": 0.1, "feeRate": 0.1, "add_inputs": True})
+ 
+         self.log.info("- raises RPC error if both feeRate and estimate_mode passed")
+@@ -958,7 +958,7 @@
+         assert_equal(analysis['error'], 'PSBT is not valid. Input 0 spends unspendable output')
+ 
+         self.log.info("PSBT with invalid values should have error message and Creator as next")
+-        analysis = self.nodes[0].analyzepsbt('cHNidP8BAHECAAAAAfA00BFgAm6tp86RowwH6BMImQNL5zXUcTT97XoLGz0BAAAAAAD/////AgD5ApUAAAAAFgAUKNw0x8HRctAgmvoevm4u1SbN7XL87QKVAAAAABYAFPck4gF7iL4NL4wtfRAKgQbghiTUAAAAAAABAR8AgIFq49AHABYAFJUDtxf2PHo641HEOBOAIvFMNTr2AAAA')
++        analysis = self.nodes[0].analyzepsbt('cHNidP8BAHECAAAAAfA00BFgAm6tp86RowwH6BMImQNL5zXUcTT97XoLGz0BAAAAAAD/////AgD5ApUAAAAAFgAUKNw0x8HRctAgmvoevm4u1SbN7XL87QKVAAAAABYAFPck4gF7iL4NL4wtfRAKgQbghiTUAAAAAAABAR8BAMFv8oYjABYAFJUDtxf2PHo641HEOBOAIvFMNTr2AAAA')
+         assert_equal(analysis['next'], 'creator')
+         assert_equal(analysis['error'], 'PSBT is not valid. Input 0 has invalid value')
+ 
+@@ -966,7 +966,7 @@
+         analysis = self.nodes[0].analyzepsbt('cHNidP8BAHECAAAAAZYezcxdnbXoQCmrD79t/LzDgtUo9ERqixk8wgioAobrAAAAAAD9////AlDDAAAAAAAAFgAUy/UxxZuzZswcmFnN/E9DGSiHLUsuGPUFAAAAABYAFLsH5o0R38wXx+X2cCosTMCZnQ4baAAAAAABAR8A4fUFAAAAABYAFOBI2h5thf3+Lflb2LGCsVSZwsltIgIC/i4dtVARCRWtROG0HHoGcaVklzJUcwo5homgGkSNAnJHMEQCIGx7zKcMIGr7cEES9BR4Kdt/pzPTK3fKWcGyCJXb7MVnAiALOBgqlMH4GbC1HDh/HmylmO54fyEy4lKde7/BT/PWxwEBAwQBAAAAIgYC/i4dtVARCRWtROG0HHoGcaVklzJUcwo5homgGkSNAnIYDwVpQ1QAAIABAACAAAAAgAAAAAAAAAAAAAAiAgL+CIiB59NSCssOJRGiMYQK1chahgAaaJpIXE41Cyir+xgPBWlDVAAAgAEAAIAAAACAAQAAAAAAAAAA')
+         assert_equal(analysis['next'], 'finalizer')
+ 
+-        analysis = self.nodes[0].analyzepsbt('cHNidP8BAHECAAAAAfA00BFgAm6tp86RowwH6BMImQNL5zXUcTT97XoLGz0BAAAAAAD/////AgCAgWrj0AcAFgAUKNw0x8HRctAgmvoevm4u1SbN7XL87QKVAAAAABYAFPck4gF7iL4NL4wtfRAKgQbghiTUAAAAAAABAR8A8gUqAQAAABYAFJUDtxf2PHo641HEOBOAIvFMNTr2AAAA')
++        analysis = self.nodes[0].analyzepsbt('cHNidP8BAHECAAAAAfA00BFgAm6tp86RowwH6BMImQNL5zXUcTT97XoLGz0BAAAAAAD/////AgEAwW/yhiMAFgAUKNw0x8HRctAgmvoevm4u1SbN7XL87QKVAAAAABYAFPck4gF7iL4NL4wtfRAKgQbghiTUAAAAAAABAR8A8gUqAQAAABYAFJUDtxf2PHo641HEOBOAIvFMNTr2AAAA')
+         assert_equal(analysis['next'], 'creator')
+         assert_equal(analysis['error'], 'PSBT is not valid. Output amount invalid')
+ 
+diff -ru a/rpc_rawtransaction.py b/rpc_rawtransaction.py
+--- a/rpc_rawtransaction.py
++++ b/rpc_rawtransaction.py
+@@ -294,7 +294,7 @@
+         self.nodes[0].createrawtransaction(inputs=[], outputs={})  # Should not throw for backwards compatibility
+         self.nodes[0].createrawtransaction(inputs=[], outputs=[])
+         assert_raises_rpc_error(-8, "Data must be hexadecimal string", self.nodes[0].createrawtransaction, [], {'data': 'foo'})
+-        assert_raises_rpc_error(-5, "Invalid Bitcoin address", self.nodes[0].createrawtransaction, [], {'foo': 0})
++        assert_raises_rpc_error(-5, "Invalid Quagentum address", self.nodes[0].createrawtransaction, [], {'foo': 0})
+         assert_raises_rpc_error(-3, "Invalid amount", self.nodes[0].createrawtransaction, [], {address: 'foo'})
+         assert_raises_rpc_error(-3, "Amount out of range", self.nodes[0].createrawtransaction, [], {address: -1})
+         assert_raises_rpc_error(-8, "Invalid parameter, duplicated address: %s" % address, self.nodes[0].createrawtransaction, [], multidict([(address, 1), (address, 1)]))
+diff -ru a/test_framework/util.py b/test_framework/util.py
+--- a/test_framework/util.py
++++ b/test_framework/util.py
+@@ -610,7 +610,7 @@
+         if platform.system() == "Darwin":
+             datadir = temp_dir / "Library/Application Support/Bitcoin"
+         else:
+-            datadir = temp_dir / ".bitcoin"
++            datadir = temp_dir / ".quagentum"
+     return env, datadir
+ 
+ 
+diff -ru a/wallet_fundrawtransaction.py b/wallet_fundrawtransaction.py
+--- a/wallet_fundrawtransaction.py
++++ b/wallet_fundrawtransaction.py
+@@ -308,7 +308,7 @@
+         dec_tx  = self.nodes[2].decoderawtransaction(rawtx)
+         assert_equal(utx['txid'], dec_tx['vin'][0]['txid'])
+ 
+-        assert_raises_rpc_error(-5, "Change address must be a valid bitcoin address", self.nodes[2].fundrawtransaction, rawtx, changeAddress='foobar')
++        assert_raises_rpc_error(-5, "Change address must be a valid Quagentum address", self.nodes[2].fundrawtransaction, rawtx, changeAddress='foobar')
+ 
+     def test_valid_change_address(self):
+         self.log.info("Test fundrawtxn with a provided change address")
+@@ -871,7 +871,7 @@
+         node.fundrawtransaction(rawtx, feeRate=0.00000999, add_inputs=True)
+ 
+         self.log.info("- raises RPC error if both feeRate and fee_rate are passed")
+-        assert_raises_rpc_error(-8, "Cannot specify both fee_rate (sat/vB) and feeRate (BTC/kvB)",
++        assert_raises_rpc_error(-8, "Cannot specify both fee_rate (sat/vB) and feeRate (QGTM/kvB)",
+             node.fundrawtransaction, rawtx, fee_rate=0.1, feeRate=0.1, add_inputs=True)
+ 
+         self.log.info("- raises RPC error if both feeRate and estimate_mode passed")
+@@ -914,7 +914,7 @@
+         outputs = {self.nodes[2].getnewaddress(): 1}
+         rawtx = self.nodes[3].createrawtransaction(inputs, outputs)
+ 
+-        # Test subtract fee from outputs with feeRate (BTC/kvB)
++        # Test subtract fee from outputs with feeRate (QGTM/kvB)
+         result = [self.nodes[3].fundrawtransaction(rawtx, fee_rate=self.fee_rate_sats_per_vb),
+             self.nodes[3].fundrawtransaction(rawtx, subtractFeeFromOutputs=[], fee_rate=self.fee_rate_sats_per_vb),  # empty subtraction list
+             self.nodes[3].fundrawtransaction(rawtx, subtractFeeFromOutputs=[0], fee_rate=self.fee_rate_sats_per_vb), # uses self.min_relay_tx_fee (set by fee_rate in sat/vB)
+diff -ru a/wallet_listreceivedby.py b/wallet_listreceivedby.py
+--- a/wallet_listreceivedby.py
++++ b/wallet_listreceivedby.py
+@@ -133,7 +133,7 @@
+         assert_equal(balance, Decimal("0.3"))
+ 
+         # Test invalid address format error
+-        assert_raises_rpc_error(-5, "Invalid Bitcoin address", self.nodes[1].getreceivedbyaddress, "invalid_address")
++        assert_raises_rpc_error(-5, "Invalid Quagentum address", self.nodes[1].getreceivedbyaddress, "invalid_address")
+ 
+         self.log.info("listreceivedbylabel + getreceivedbylabel Test")
+ 
+diff -ru a/wallet_send.py b/wallet_send.py
+--- a/wallet_send.py
++++ b/wallet_send.py
+@@ -382,7 +382,7 @@
+ 
+         self.log.info("Manual change address and position...")
+         self.test_send(from_wallet=w0, to_wallet=w1, amount=1, change_address="not an address",
+-                       expect_error=(-5, "Change address must be a valid bitcoin address"))
++                       expect_error=(-5, "Change address must be a valid Quagentum address"))
+         change_address = w0.getnewaddress()
+         self.test_send(from_wallet=w0, to_wallet=w1, amount=1, add_to_wallet=False, change_address=change_address)
+         assert res["complete"]

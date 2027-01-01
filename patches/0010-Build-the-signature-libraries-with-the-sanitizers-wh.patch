@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Thu, 17 Dec 2026 03:44:47 +0000
+Subject: [PATCH 10/46] Build the signature libraries with the sanitizers when
+ they are enabled
+
+Fuzzing saw neither coverage nor memory errors inside them. Normal builds are
+unchanged (same binaries).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/crypto/pq/CMakeLists.txt | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/crypto/pq/CMakeLists.txt b/src/crypto/pq/CMakeLists.txt
+index 6bb3d18..89acbc9 100644
+--- a/src/crypto/pq/CMakeLists.txt
++++ b/src/crypto/pq/CMakeLists.txt
+@@ -13,5 +13,7 @@ add_library(coinlab_pqsig STATIC
+ )
+ target_compile_definitions(coinlab_pqsig PUBLIC MLD_CONFIG_FILE="${CMAKE_CURRENT_SOURCE_DIR}/mldsa_config.h")
+ target_include_directories(coinlab_pqsig INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
++# Empty unless SANITIZERS is set. Without it, fuzzing sees neither coverage nor memory errors here.
++target_link_libraries(coinlab_pqsig PRIVATE sanitize_interface)
+ target_compile_options(coinlab_pqsig PRIVATE -O3 -fno-strict-aliasing)
+ set_target_properties(coinlab_pqsig PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
+-- 
+2.43.0
+

@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Tue, 15 Dec 2026 13:57:24 +0000
+Subject: [PATCH 05/46] Pin the RandomX result with a known answer, keep the
+ build setting local
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/CMakeLists.txt                      |  1 -
+ src/crypto/rx/CMakeLists.txt            |  2 +-
+ src/crypto/rx/src/asm/configuration.asm |  2 +-
+ src/test/lab_tests.cpp                  | 24 ++++++++++++++++++++++++
+ 4 files changed, 26 insertions(+), 3 deletions(-)
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index f20ac8b..2c53c59 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -53,7 +53,6 @@ target_link_libraries(bitcoin_clientversion
+ add_dependencies(bitcoin_clientversion generate_build_info)
+ 
+ add_subdirectory(crypto)
+-set(BUILD_SHARED_LIBS OFF)
+ add_subdirectory(crypto/rx EXCLUDE_FROM_ALL)
+ add_subdirectory(util)
+ if(ENABLE_IPC)
+diff --git a/src/crypto/rx/CMakeLists.txt b/src/crypto/rx/CMakeLists.txt
+index f19f411..18afd7b 100644
+--- a/src/crypto/rx/CMakeLists.txt
++++ b/src/crypto/rx/CMakeLists.txt
+@@ -211,7 +211,7 @@ endif()
+ 
+ set(RANDOMX_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/src" CACHE STRING "RandomX Include path")
+ 
+-add_library(randomx ${randomx_sources})
++add_library(randomx STATIC ${randomx_sources})
+ 
+ if(TARGET generate-asm)
+   add_dependencies(randomx generate-asm)
+diff --git a/src/crypto/rx/src/asm/configuration.asm b/src/crypto/rx/src/asm/configuration.asm
+index 794d7ad..3296e08 100644
+--- a/src/crypto/rx/src/asm/configuration.asm
++++ b/src/crypto/rx/src/asm/configuration.asm
+@@ -2,7 +2,7 @@
+ RANDOMX_ARGON_MEMORY EQU 262144t
+ RANDOMX_ARGON_ITERATIONS EQU 3t
+ RANDOMX_ARGON_LANES EQU 1t
+-RANDOMX_ARGON_SALT TEXTEQU <"RandomX\x03">
++RANDOMX_ARGON_SALT TEXTEQU <"CoinlabRx\x01">
+ RANDOMX_CACHE_ACCESSES EQU 8t
+ RANDOMX_SUPERSCALAR_LATENCY EQU 170t
+ RANDOMX_DATASET_BASE_SIZE EQU 2147483648t
+diff --git a/src/test/lab_tests.cpp b/src/test/lab_tests.cpp
+index 797a4d0..50d63f1 100644
+--- a/src/test/lab_tests.cpp
++++ b/src/test/lab_tests.cpp
+@@ -6,15 +6,19 @@
+ #include <chain.h>
+ #include <chainparams.h>
+ #include <consensus/amount.h>
++#include <crypto/rx/src/randomx.h>
+ #include <headerssync.h>
+ #include <pow.h>
+ #include <rxpow.h>
+ #include <test/util/setup_common.h>
+ #include <util/chaintype.h>
++#include <util/strencodings.h>
+ #include <validation.h>
+ 
+ #include <boost/test/unit_test.hpp>
+ 
++#include <array>
++#include <string>
+ #include <utility>
+ #include <vector>
+ 
+@@ -192,4 +196,24 @@ BOOST_AUTO_TEST_CASE(presync_rejects_invented_work)
+     SetMockTime(0);
+ }
+ 
++BOOST_AUTO_TEST_CASE(randomx_known_answer)
++{
++    // Computed with the official RandomX v1.2.3 source and only the Argon2 salt changed. Every
++    // platform and both the interpreter and the compiled path must produce this exact value,
++    // or nodes would disagree about which blocks are valid.
++    const std::string key{"coinlab known answer key"}, input{"coinlab known answer input"};
++    for (const randomx_flags flags : {RANDOMX_FLAG_DEFAULT, randomx_get_flags()}) {
++        randomx_cache* cache{randomx_alloc_cache(flags)};
++        BOOST_REQUIRE(cache);
++        randomx_init_cache(cache, key.data(), key.size());
++        randomx_vm* vm{randomx_create_vm(flags, cache, nullptr)};
++        BOOST_REQUIRE(vm);
++        std::array<unsigned char, RANDOMX_HASH_SIZE> out;
++        randomx_calculate_hash(vm, input.data(), input.size(), out.data());
++        randomx_destroy_vm(vm);
++        randomx_release_cache(cache);
++        BOOST_CHECK_EQUAL(HexStr(out), "0efc24706ef5638f3a75afd86081660d2487bff6f860bf3075ad59476272439c");
++    }
++}
++
+ BOOST_AUTO_TEST_SUITE_END()
+-- 
+2.43.0
+

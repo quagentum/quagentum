@@ -1,0 +1,6 @@
+# Windows 묶음 시험용 — Wine 에서 .exe 를 실제로 돌린다(비트코인 코어 CI 의 Windows 시험과 같은 방식)
+FROM ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends wine64 wine ca-certificates unzip python3 procps \
+ && rm -rf /var/lib/apt/lists/*
+ENV WINEDEBUG=-all WINEPREFIX=/tmp/wp

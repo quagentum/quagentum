@@ -1,0 +1,1618 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Tue, 15 Dec 2026 10:53:49 +0000
+Subject: [PATCH 02/46] Add lab and labreg chains: RandomX proof of work, ASERT
+ difficulty, founding share
+
+Bitcoin chains keep their rules unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/CMakeLists.txt                           |   4 +
+ src/bitcoin-cli.cpp                          |   4 +
+ src/chainparams.cpp                          |   4 +
+ src/chainparamsbase.cpp                      |   4 +
+ src/chainparamsbase.h                        |   2 +-
+ src/common/args.cpp                          |   2 +
+ src/consensus/params.h                       |  25 +++
+ src/crypto/rx/CMakeLists.txt                 |  49 +----
+ src/crypto/rx/src/configuration.h            |   2 +-
+ src/crypto/rx/src/jit_compiler_a64_static.S  |   4 +
+ src/crypto/rx/src/jit_compiler_rv64_static.S |   4 +
+ src/crypto/rx/src/jit_compiler_x86_static.S  |   4 +
+ src/headerssync.cpp                          |  40 +++-
+ src/headerssync.h                            |  19 ++
+ src/init.cpp                                 |   6 +
+ src/kernel/CMakeLists.txt                    |   1 +
+ src/kernel/chainparams.cpp                   | 106 +++++++++
+ src/kernel/chainparams.h                     |   3 +-
+ src/net_processing.cpp                       |  13 +-
+ src/node/chainstate.cpp                      |   2 +-
+ src/node/miner.cpp                           |  11 +-
+ src/pow.cpp                                  |  36 +++
+ src/pow.h                                    |  12 +-
+ src/rpc/mining.cpp                           |  40 +++-
+ src/rxpow.cpp                                | 220 +++++++++++++++++++
+ src/rxpow.h                                  |  55 +++++
+ src/test/CMakeLists.txt                      |   1 +
+ src/test/lab_tests.cpp                       | 195 ++++++++++++++++
+ src/util/chaintype.cpp                       |   8 +
+ src/util/chaintype.h                         |   2 +
+ src/validation.cpp                           |  82 ++++++-
+ src/validation.h                             |   7 +
+ src/wallet/walletutil.cpp                    |   3 +-
+ 33 files changed, 901 insertions(+), 69 deletions(-)
+ create mode 100644 src/rxpow.cpp
+ create mode 100644 src/rxpow.h
+ create mode 100644 src/test/lab_tests.cpp
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index ad18115..f20ac8b 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -53,6 +53,8 @@ target_link_libraries(bitcoin_clientversion
+ add_dependencies(bitcoin_clientversion generate_build_info)
+ 
+ add_subdirectory(crypto)
++set(BUILD_SHARED_LIBS OFF)
++add_subdirectory(crypto/rx EXCLUDE_FROM_ALL)
+ add_subdirectory(util)
+ if(ENABLE_IPC)
+   add_subdirectory(ipc)
+@@ -125,6 +127,7 @@ add_library(bitcoin_common STATIC EXCLUDE_FROM_ALL
+   pow.cpp
+   protocol.cpp
+   psbt.cpp
++  rxpow.cpp
+   rpc/rawtransaction_util.cpp
+   rpc/request.cpp
+   rpc/util.cpp
+@@ -143,6 +146,7 @@ target_link_libraries(bitcoin_common
+     bitcoin_util
+     univalue
+     secp256k1
++    randomx
+     Boost::headers
+     $<TARGET_NAME_IF_EXISTS:USDT::headers>
+     $<$<PLATFORM_ID:Windows>:ws2_32>
+diff --git a/src/bitcoin-cli.cpp b/src/bitcoin-cli.cpp
+index 909ed09..4e66385 100644
+--- a/src/bitcoin-cli.cpp
++++ b/src/bitcoin-cli.cpp
+@@ -434,6 +434,10 @@ private:
+             return " signet";
+         case ChainType::REGTEST:
+             return " regtest";
++        case ChainType::LAB:
++            return " lab";
++        case ChainType::LABREG:
++            return " labreg";
+         case ChainType::MAIN:
+             return "";
+         }
+diff --git a/src/chainparams.cpp b/src/chainparams.cpp
+index 32c3bff..a9343bf 100644
+--- a/src/chainparams.cpp
++++ b/src/chainparams.cpp
+@@ -133,6 +133,10 @@ std::unique_ptr<const CChainParams> CreateChainParams(const ArgsManager& args, c
+         ReadRegTestArgs(args, opts);
+         return CChainParams::RegTest(opts);
+     }
++    case ChainType::LAB:
++        return CChainParams::Lab(/*fast=*/false);
++    case ChainType::LABREG:
++        return CChainParams::Lab(/*fast=*/true);
+     }
+     assert(false);
+ }
+diff --git a/src/chainparamsbase.cpp b/src/chainparamsbase.cpp
+index d816d1a..daaa5d9 100644
+--- a/src/chainparamsbase.cpp
++++ b/src/chainparamsbase.cpp
+@@ -50,6 +50,10 @@ std::unique_ptr<CBaseChainParams> CreateBaseChainParams(const ChainType chain)
+         return std::make_unique<CBaseChainParams>("signet", 38332);
+     case ChainType::REGTEST:
+         return std::make_unique<CBaseChainParams>("regtest", 18443);
++    case ChainType::LAB:
++        return std::make_unique<CBaseChainParams>("lab", 29332);
++    case ChainType::LABREG:
++        return std::make_unique<CBaseChainParams>("labreg", 29443);
+     }
+     assert(false);
+ }
+diff --git a/src/chainparamsbase.h b/src/chainparamsbase.h
+index 1407f19..a5b80ae 100644
+--- a/src/chainparamsbase.h
++++ b/src/chainparamsbase.h
+@@ -52,6 +52,6 @@ const CBaseChainParams& BaseParams();
+ void SelectBaseParams(ChainType chain);
+ 
+ /** List of possible chain / network names  */
+-#define LIST_CHAIN_NAMES "main, test, testnet4, signet, regtest"
++#define LIST_CHAIN_NAMES "main, test, testnet4, signet, regtest, lab, labreg"
+ 
+ #endif // BITCOIN_CHAINPARAMSBASE_H
+diff --git a/src/common/args.cpp b/src/common/args.cpp
+index 5c8589c..54816a7 100644
+--- a/src/common/args.cpp
++++ b/src/common/args.cpp
+@@ -160,6 +160,8 @@ std::list<SectionInfo> ArgsManager::GetUnrecognizedSections() const
+         ChainTypeToString(ChainType::TESTNET),
+         ChainTypeToString(ChainType::TESTNET4),
+         ChainTypeToString(ChainType::MAIN),
++        ChainTypeToString(ChainType::LAB),
++        ChainTypeToString(ChainType::LABREG),
+     };
+ 
+     LOCK(cs_args);
+diff --git a/src/consensus/params.h b/src/consensus/params.h
+index 93ee071..77520db 100644
+--- a/src/consensus/params.h
++++ b/src/consensus/params.h
+@@ -84,6 +84,31 @@ struct BIP9Deployment {
+ struct Params {
+     uint256 hashGenesisBlock;
+     int nSubsidyHalvingInterval;
++    /** Subsidy of the first halving period, in base units. */
++    int64_t nInitialSubsidy{50 * 100'000'000LL};
++    /** Maximum number of seconds a block may be ahead of our clock. */
++    int64_t nMaxFutureBlockTime{2 * 60 * 60};
++
++    /** Use RandomX (see rxpow.h) with per-block ASERT difficulty instead of SHA256d. */
++    bool fPowRandomX{false};
++    /** The RandomX key changes every nRxKeyInterval blocks, nRxKeyLag blocks after the key block. */
++    int64_t nRxKeyInterval{2048};
++    int64_t nRxKeyLag{64};
++    /** ASERT: seconds behind (ahead of) schedule that double (halve) the target. */
++    int64_t nAsertHalfLife{7200};
++    /** ASERT anchor: time and target of the genesis block. The genesis time is the
++     *  announced start of mining, so nobody can backdate the schedule. */
++    int64_t nAsertAnchorTime{0};
++    uint32_t nAsertAnchorBits{0};
++
++    /** Outputs that the coinbase of blocks 1..nFoundingLastHeight must contain. */
++    struct FoundingOutput {
++        std::vector<uint8_t> script;
++        /** Share of the block subsidy in 1/10000. Fees are never shared. */
++        int bps;
++    };
++    std::vector<FoundingOutput> vFoundingOutputs;
++    int nFoundingLastHeight{0};
+     /**
+      * Hashes of blocks that
+      * - are known to be consensus valid, and
+diff --git a/src/crypto/rx/CMakeLists.txt b/src/crypto/rx/CMakeLists.txt
+index 000eaef..f19f411 100644
+--- a/src/crypto/rx/CMakeLists.txt
++++ b/src/crypto/rx/CMakeLists.txt
+@@ -222,51 +222,4 @@ set_property(TARGET randomx PROPERTY CXX_STANDARD 11)
+ set_property(TARGET randomx PROPERTY CXX_STANDARD_REQUIRED ON)
+ set_property(TARGET randomx PROPERTY PUBLIC_HEADER src/randomx.h)
+ 
+-include(GNUInstallDirs)
+-install(TARGETS randomx
+-  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+-  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+-  PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+-
+-add_executable(randomx-tests
+-  src/tests/tests.cpp)
+-target_link_libraries(randomx-tests
+-  PRIVATE randomx)
+-set_property(TARGET randomx-tests PROPERTY POSITION_INDEPENDENT_CODE ON)
+-set_property(TARGET randomx-tests PROPERTY CXX_STANDARD 11)
+-
+-add_executable(randomx-codegen
+-  src/tests/code-generator.cpp)
+-target_link_libraries(randomx-codegen
+-  PRIVATE randomx)
+-
+-set_property(TARGET randomx-codegen PROPERTY POSITION_INDEPENDENT_CODE ON)
+-set_property(TARGET randomx-codegen PROPERTY CXX_STANDARD 11)
+-
+-if(NOT Threads_FOUND AND UNIX AND NOT APPLE)
+-  set(THREADS_PREFER_PTHREAD_FLAG ON)
+-  find_package(Threads)
+-endif()
+-
+-add_executable(randomx-benchmark
+-  src/tests/benchmark.cpp
+-  src/tests/affinity.cpp)
+-target_link_libraries(randomx-benchmark
+-  PRIVATE randomx
+-  PRIVATE ${CMAKE_THREAD_LIBS_INIT})
+-
+-include(CheckCXXSourceCompiles)
+-check_cxx_source_compiles("
+-#include <cstdint>
+-#include <atomic>
+-int main() {
+-  std::atomic<uint64_t> a;
+-  a.is_lock_free();
+-}" HAVE_CXX_ATOMICS)
+-
+-if(NOT HAVE_CXX_ATOMICS)
+-  target_link_libraries(randomx-benchmark
+-    PRIVATE "atomic")
+-endif()
+-set_property(TARGET randomx-benchmark PROPERTY POSITION_INDEPENDENT_CODE ON)
+-set_property(TARGET randomx-benchmark PROPERTY CXX_STANDARD 11)
++# Install rules, tests and benchmarks removed: only the static library is used.
+diff --git a/src/crypto/rx/src/configuration.h b/src/crypto/rx/src/configuration.h
+index 84400dd..1ac99e6 100644
+--- a/src/crypto/rx/src/configuration.h
++++ b/src/crypto/rx/src/configuration.h
+@@ -38,7 +38,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ #define RANDOMX_ARGON_LANES        1
+ 
+ //Argon2d salt
+-#define RANDOMX_ARGON_SALT         "RandomX\x03"
++#define RANDOMX_ARGON_SALT         "CoinlabRx\x01"
+ 
+ //Number of random Cache accesses per Dataset item. Minimum is 2.
+ #define RANDOMX_CACHE_ACCESSES     8
+diff --git a/src/crypto/rx/src/jit_compiler_a64_static.S b/src/crypto/rx/src/jit_compiler_a64_static.S
+index bad9db8..0b66fe1 100644
+--- a/src/crypto/rx/src/jit_compiler_a64_static.S
++++ b/src/crypto/rx/src/jit_compiler_a64_static.S
+@@ -583,3 +583,7 @@ DECL(randomx_calc_dataset_item_aarch64_store_result):
+ 	ret
+ 
+ DECL(randomx_calc_dataset_item_aarch64_end):
++
++#if defined(__linux__) && defined(__ELF__)
++.section .note.GNU-stack,"",%progbits
++#endif
+diff --git a/src/crypto/rx/src/jit_compiler_rv64_static.S b/src/crypto/rx/src/jit_compiler_rv64_static.S
+index 240bbf5..7ab3bbf 100644
+--- a/src/crypto/rx/src/jit_compiler_rv64_static.S
++++ b/src/crypto/rx/src/jit_compiler_rv64_static.S
+@@ -1233,3 +1233,7 @@ DECL(randomx_riscv64_ssh_prefetch):
+ 
+ DECL(randomx_riscv64_ssh_end):
+     nop
++
++#if defined(__linux__) && defined(__ELF__)
++.section .note.GNU-stack,"",%progbits
++#endif
+diff --git a/src/crypto/rx/src/jit_compiler_x86_static.S b/src/crypto/rx/src/jit_compiler_x86_static.S
+index 9193b21..52f1927 100644
+--- a/src/crypto/rx/src/jit_compiler_x86_static.S
++++ b/src/crypto/rx/src/jit_compiler_x86_static.S
+@@ -228,3 +228,7 @@ DECL(randomx_reciprocal_fast):
+ 	mov rcx, rdi
+ #endif
+ 	#include "asm/randomx_reciprocal.inc"
++
++#if defined(__linux__) && defined(__ELF__)
++.section .note.GNU-stack,"",%progbits
++#endif
+diff --git a/src/headerssync.cpp b/src/headerssync.cpp
+index 039e7f6..a64b088 100644
+--- a/src/headerssync.cpp
++++ b/src/headerssync.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <logging.h>
+ #include <pow.h>
++#include <rxpow.h>
+ #include <util/check.h>
+ #include <util/time.h>
+ #include <util/vector.h>
+@@ -39,7 +40,7 @@ HeadersSyncState::HeadersSyncState(NodeId id,
+     // chain to be longer than this (at the current time -- in the future we
+     // could try again, if necessary, to sync a longer chain).
+     const auto max_seconds_since_start{(Ticks<std::chrono::seconds>(NodeClock::now() - NodeSeconds{std::chrono::seconds{chain_start.GetMedianTimePast()}}))
+-                                       + MAX_FUTURE_BLOCK_TIME};
++                                       + m_consensus_params.nMaxFutureBlockTime};
+     m_max_commitments = 6 * max_seconds_since_start / m_params.commitment_period;
+ 
+     LogDebug(BCLog::NET, "Initial headers sync started with peer=%d: height=%i, max_commitments=%i, min_work=%s\n", m_id, m_current_height, m_max_commitments, m_minimum_required_work.ToString());
+@@ -52,6 +53,7 @@ void HeadersSyncState::Finalize()
+ {
+     Assume(m_download_state != State::FINAL);
+     ClearShrink(m_header_commitments);
++    m_key_hashes.clear();
+     m_last_header_received.SetNull();
+     ClearShrink(m_redownloaded_headers);
+     m_redownload_buffer_last_hash.SetNull();
+@@ -81,6 +83,7 @@ HeadersSyncState::ProcessingResult HeadersSyncState::ProcessNextHeaders(
+         // occasionally add commitments to them, until we reach our work
+         // threshold (at which point m_download_state is updated to REDOWNLOAD).
+         ret.success = ValidateAndStoreHeadersCommitments(received_headers);
++        ret.invalid_pow = m_invalid_pow;
+         if (ret.success) {
+             if (full_headers_message || m_download_state == State::REDOWNLOAD) {
+                 // A full headers message means the peer may have more to give us;
+@@ -174,6 +177,20 @@ bool HeadersSyncState::ValidateAndStoreHeadersCommitments(std::span<const CBlock
+     return true;
+ }
+ 
++bool HeadersSyncState::DifficultyAllowed(int64_t prev_height, int64_t prev_time, uint32_t prev_bits, const CBlockHeader& current) const
++{
++    // ASERT needs nothing but the previous header, so the exact value can be required.
++    if (m_consensus_params.fPowRandomX) return current.nBits == AsertNextWork(prev_height, prev_time, m_consensus_params);
++    return PermittedDifficultyTransition(m_consensus_params, prev_height + 1, prev_bits, current.nBits);
++}
++
++uint256 HeadersSyncState::PresyncKey(int64_t height) const
++{
++    const int64_t key_height{rxpow::KeyHeight(height, m_consensus_params)};
++    if (key_height <= m_chain_start.nHeight) return Assert(m_chain_start.GetAncestor(key_height))->GetBlockHash();
++    return m_key_hashes.at(key_height);
++}
++
+ bool HeadersSyncState::ValidateAndProcessSingleHeader(const CBlockHeader& current)
+ {
+     Assume(m_download_state == State::PRESYNC);
+@@ -186,12 +203,23 @@ bool HeadersSyncState::ValidateAndProcessSingleHeader(const CBlockHeader& curren
+     // work chain if they compress the work into as few blocks as possible,
+     // so don't let anyone give a chain that would violate the difficulty
+     // adjustment maximum.
+-    if (!PermittedDifficultyTransition(m_consensus_params, next_height,
+-                m_last_header_received.nBits, current.nBits)) {
++    if (!DifficultyAllowed(m_current_height, m_last_header_received.nTime, m_last_header_received.nBits, current)) {
+         LogDebug(BCLog::NET, "Initial headers sync aborted with peer=%d: invalid difficulty transition at height=%i (presync phase)\n", m_id, next_height);
+         return false;
+     }
+ 
++    if (m_consensus_params.fPowRandomX) {
++        if (m_sample_rng.randrange(POW_SAMPLE_RATE) == 0 && !rxpow::Check(current, PresyncKey(next_height), m_consensus_params)) {
++            LogDebug(BCLog::NET, "Initial headers sync aborted with peer=%d: invalid proof of work at height=%i (presync phase)\n", m_id, next_height);
++            m_invalid_pow = true;
++            return false;
++        }
++        if (next_height % m_consensus_params.nRxKeyInterval == 0) {
++            m_key_hashes.emplace(next_height, current.GetHash());
++            if (m_key_hashes.size() > 2) m_key_hashes.erase(m_key_hashes.begin());
++        }
++    }
++
+     if (next_height % m_params.commitment_period == m_commit_offset) {
+         // Add a commitment.
+         m_header_commitments.push_back(m_hasher(current.GetHash()) & 1);
+@@ -228,14 +256,16 @@ bool HeadersSyncState::ValidateAndStoreRedownloadedHeader(const CBlockHeader& he
+ 
+     // Check that the difficulty adjustments are within our tolerance:
+     uint32_t previous_nBits{0};
++    int64_t previous_time{0};
+     if (!m_redownloaded_headers.empty()) {
+         previous_nBits = m_redownloaded_headers.back().nBits;
++        previous_time = m_redownloaded_headers.back().nTime;
+     } else {
+         previous_nBits = m_chain_start.nBits;
++        previous_time = m_chain_start.GetBlockTime();
+     }
+ 
+-    if (!PermittedDifficultyTransition(m_consensus_params, next_height,
+-                previous_nBits, header.nBits)) {
++    if (!DifficultyAllowed(next_height - 1, previous_time, previous_nBits, header)) {
+         LogDebug(BCLog::NET, "Initial headers sync aborted with peer=%d: invalid difficulty transition at height=%i (redownload phase)\n", m_id, next_height);
+         return false;
+     }
+diff --git a/src/headerssync.h b/src/headerssync.h
+index 6d72087..812a120 100644
+--- a/src/headerssync.h
++++ b/src/headerssync.h
+@@ -12,9 +12,11 @@
+ #include <primitives/block.h>
+ #include <uint256.h>
+ #include <util/bitdeque.h>
++#include <random.h>
+ #include <util/hasher.h>
+ 
+ #include <deque>
++#include <map>
+ #include <vector>
+ 
+ // A compressed CBlockHeader, which leaves out the prevhash
+@@ -145,6 +147,8 @@ public:
+         std::vector<CBlockHeader> pow_validated_headers;
+         bool success{false};
+         bool request_more{false};
++        /** The peer sent a header whose RandomX proof of work is wrong. */
++        bool invalid_pow{false};
+     };
+ 
+     /** Process a batch of headers, once a sync via this mechanism has started
+@@ -185,6 +189,12 @@ protected:
+     const size_t m_commit_offset;
+ 
+ private:
++    /** Whether the difficulty of `current` may follow a header with the given height, time and nBits. */
++    bool DifficultyAllowed(int64_t prev_height, int64_t prev_time, uint32_t prev_bits, const CBlockHeader& current) const;
++
++    /** RandomX chains: key for the header at `height` of the chain seen during PRESYNC. */
++    uint256 PresyncKey(int64_t height) const;
++
+     /** Clear out all download state that might be in progress (freeing any used
+      * memory), and mark this object as no longer usable.
+      */
+@@ -276,6 +286,15 @@ private:
+      */
+     bool m_process_all_remaining_headers{false};
+ 
++    /** RandomX chains: ids of the latest key blocks seen during PRESYNC, by height. */
++    std::map<int64_t, uint256> m_key_hashes;
++
++    /** RandomX chains: PRESYNC verifies a random header out of this many. Claimed work is
++     *  free to invent otherwise; full verification follows before a header is stored. */
++    static constexpr uint64_t POW_SAMPLE_RATE{64};
++    FastRandomContext m_sample_rng;
++    bool m_invalid_pow{false};
++
+     /** Current state of our headers sync. */
+     State m_download_state{State::PRESYNC};
+ };
+diff --git a/src/init.cpp b/src/init.cpp
+index 41783ef..fa95e23 100644
+--- a/src/init.cpp
++++ b/src/init.cpp
+@@ -64,6 +64,7 @@
+ #include <policy/policy.h>
+ #include <policy/settings.h>
+ #include <protocol.h>
++#include <rxpow.h>
+ #include <rpc/blockchain.h>
+ #include <rpc/register.h>
+ #include <rpc/server.h>
+@@ -660,6 +661,8 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
+     argsman.AddArg("-capturemessages", "Capture all P2P messages to disk", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+     argsman.AddArg("-mocktime=<n>", "Replace actual time with " + UNIX_EPOCH_TIME + " (default: 0)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+     argsman.AddArg("-maxsigcachesize=<n>", strprintf("Limit sum of signature cache and script execution cache sizes to <n> MiB (default: %u)", DEFAULT_VALIDATION_CACHE_BYTES >> 20), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
++    argsman.AddArg("-rxcaches=<n>", "Number of RandomX key caches to keep, 256 MiB each (default: 2)", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
++    argsman.AddArg("-rxthreads=<n>", "Number of threads that verify RandomX headers (default: half of the cores, at most 4)", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+     argsman.AddArg("-maxtipage=<n>",
+                    strprintf("Maximum tip age in seconds to consider node in initial block download (default: %u)",
+                              Ticks<std::chrono::seconds>(DEFAULT_MAX_TIP_AGE)),
+@@ -1105,6 +1108,9 @@ bool AppInitParameterInteraction(const ArgsManager& args)
+     if (args.GetBoolArg("-peerbloomfilters", DEFAULT_PEERBLOOMFILTERS))
+         g_local_services = ServiceFlags(g_local_services | NODE_BLOOM);
+ 
++    rxpow::Configure(std::clamp<int64_t>(args.GetIntArg("-rxcaches", 2), 1, 16),
++                     std::clamp<int64_t>(args.GetIntArg("-rxthreads", std::clamp(GetNumCores() / 2, 1, 4)), 1, 64));
++
+     const std::vector<std::string> test_options = args.GetArgs("-test");
+     if (!test_options.empty()) {
+         if (chainparams.GetChainType() != ChainType::REGTEST) {
+diff --git a/src/kernel/CMakeLists.txt b/src/kernel/CMakeLists.txt
+index 244f009..2db9583 100644
+--- a/src/kernel/CMakeLists.txt
++++ b/src/kernel/CMakeLists.txt
+@@ -42,6 +42,7 @@ add_library(bitcoinkernel
+   ../policy/settings.cpp
+   ../policy/truc_policy.cpp
+   ../pow.cpp
++  ../rxpow.cpp
+   ../primitives/block.cpp
+   ../primitives/transaction.cpp
+   ../pubkey.cpp
+diff --git a/src/kernel/chainparams.cpp b/src/kernel/chainparams.cpp
+index b5aa24c..aa30f8a 100644
+--- a/src/kernel/chainparams.cpp
++++ b/src/kernel/chainparams.cpp
+@@ -687,6 +687,106 @@ public:
+     }
+ };
+ 
++/**
++ * Private test network of the agent-mined coin. "coinlab" is a placeholder name.
++ * `fast` gives the same rules with a trivial difficulty, short periods and mockable time.
++ */
++class CLabParams : public CChainParams
++{
++public:
++    explicit CLabParams(bool fast)
++    {
++        m_chain_type = fast ? ChainType::LABREG : ChainType::LAB;
++        consensus.signet_blocks = false;
++        consensus.signet_challenge.clear();
++        consensus.BIP34Height = 1;
++        consensus.BIP34Hash = uint256{};
++        consensus.BIP65Height = 1;
++        consensus.BIP66Height = 1;
++        consensus.CSVHeight = 1;
++        consensus.SegwitHeight = 0;
++        consensus.MinBIP9WarningHeight = 0;
++
++        // 10 coins per block. 1,050,000 blocks of 120 s is the same period as Bitcoin's
++        // 210,000 blocks of 600 s and keeps the total just below MAX_MONEY.
++        consensus.nInitialSubsidy = 10 * COIN;
++        consensus.nSubsidyHalvingInterval = fast ? 300 : 1'050'000;
++        consensus.nPowTargetSpacing = 120;
++        consensus.nPowTargetTimespan = 120; // not used: ASERT adjusts every block
++        consensus.nMaxFutureBlockTime = 600;
++        consensus.fPowAllowMinDifficultyBlocks = false;
++        consensus.enforce_BIP94 = false;
++        consensus.fPowNoRetargeting = false;
++        consensus.fPowRandomX = true;
++        consensus.powLimit = fast ? uint256{"7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}
++                                  : uint256{"03ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"};
++
++        // 5% of the subsidy until the first halving. The key is derived from a public
++        // string (see tools/lab_key.py), so it is worthless outside of this test network.
++        consensus.vFoundingOutputs = {{"001462e755bc93edf5b4cbbddd11f3e9319169afcdf3"_hex_v_u8, 500}};
++        consensus.nFoundingLastHeight = consensus.nSubsidyHalvingInterval - 1;
++
++        consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
++        consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
++        consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
++        consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].min_activation_height = 0;
++        consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].threshold = 1815;
++        consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].period = 2016;
++        consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].bit = 2;
++        consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].nStartTime = Consensus::BIP9Deployment::ALWAYS_ACTIVE;
++        consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
++        consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].min_activation_height = 0;
++        consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].threshold = 1815;
++        consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].period = 2016;
++
++        consensus.nMinimumChainWork = uint256{};
++        consensus.defaultAssumeValid = uint256{};
++
++        pchMessageStart[0] = fast ? 0xd8 : 0xd7;
++        pchMessageStart[1] = 0xa3;
++        pchMessageStart[2] = 0xc1;
++        pchMessageStart[3] = 0xe9;
++        nDefaultPort = fast ? 29444 : 29333;
++        nPruneAfterHeight = 100000;
++        m_assumed_blockchain_size = 0;
++        m_assumed_chain_state_size = 0;
++
++        // Nothing is created before block 1: the genesis output is worth 0 and unspendable.
++        const uint32_t genesis_bits{fast ? 0x207fffffU : 0x1f400000U};
++        genesis = CreateGenesisBlock("coinlab private test 15/Dec/2026 BTC 980269 ba15daa284a7121529dc32f3", CScript() << OP_RETURN, 1797331402, fast ? 1 : 143, genesis_bits, 4, 0);
++        consensus.hashGenesisBlock = genesis.GetHash();
++        consensus.nAsertAnchorTime = genesis.GetBlockTime();
++        consensus.nAsertAnchorBits = genesis.nBits;
++        assert(consensus.hashGenesisBlock == (fast ? uint256{"b20edb565b04cd9e57e36a23a06d242f034e87a63ebe3b33e52ccb7c785bea00"} : uint256{"d091bc3cad6e7cab2006bddcf1516cac853286d786ea839b8d3292f72ced3625"}));
++
++        vFixedSeeds.clear();
++        vSeeds.clear();
++
++        base58Prefixes[PUBKEY_ADDRESS] = std::vector<unsigned char>(1, fast ? 90 : 26);
++        base58Prefixes[SCRIPT_ADDRESS] = std::vector<unsigned char>(1, fast ? 92 : 28);
++        base58Prefixes[SECRET_KEY] =     std::vector<unsigned char>(1, fast ? 218 : 154);
++        base58Prefixes[EXT_PUBLIC_KEY] = {0x04, 0x1A, 0xB0, static_cast<unsigned char>(fast ? 0x11 : 0x01)};
++        base58Prefixes[EXT_SECRET_KEY] = {0x04, 0x1A, 0xB1, static_cast<unsigned char>(fast ? 0x11 : 0x01)};
++        bech32_hrp = fast ? "labrt" : "lab";
++
++        fDefaultConsistencyChecks = false;
++        m_is_mockable_chain = fast;
++
++        chainTxData = ChainTxData{.nTime = 0, .tx_count = 0, .dTxRate = 0.01};
++
++        // Copied from Testnet4.
++        m_headers_sync_params = HeadersSyncParams{
++            .commitment_period = 275,
++            .redownload_buffer_size = 7017,
++        };
++    }
++};
++
++std::unique_ptr<const CChainParams> CChainParams::Lab(bool fast)
++{
++    return std::make_unique<const CLabParams>(fast);
++}
++
+ std::unique_ptr<const CChainParams> CChainParams::SigNet(const SigNetOptions& options)
+ {
+     return std::make_unique<const SigNetParams>(options);
+@@ -730,6 +830,8 @@ std::optional<ChainType> GetNetworkForMagic(const MessageStartChars& message)
+     const auto testnet4_msg = CChainParams::TestNet4()->MessageStart();
+     const auto regtest_msg = CChainParams::RegTest({})->MessageStart();
+     const auto signet_msg = CChainParams::SigNet({})->MessageStart();
++    const auto lab_msg = CChainParams::Lab(false)->MessageStart();
++    const auto labreg_msg = CChainParams::Lab(true)->MessageStart();
+ 
+     if (std::ranges::equal(message, mainnet_msg)) {
+         return ChainType::MAIN;
+@@ -741,6 +843,10 @@ std::optional<ChainType> GetNetworkForMagic(const MessageStartChars& message)
+         return ChainType::REGTEST;
+     } else if (std::ranges::equal(message, signet_msg)) {
+         return ChainType::SIGNET;
++    } else if (std::ranges::equal(message, lab_msg)) {
++        return ChainType::LAB;
++    } else if (std::ranges::equal(message, labreg_msg)) {
++        return ChainType::LABREG;
+     }
+     return std::nullopt;
+ }
+diff --git a/src/kernel/chainparams.h b/src/kernel/chainparams.h
+index f7209be..8ad1055 100644
+--- a/src/kernel/chainparams.h
++++ b/src/kernel/chainparams.h
+@@ -95,7 +95,7 @@ public:
+     /** Default value for -checkmempool and -checkblockindex argument */
+     bool DefaultConsistencyChecks() const { return fDefaultConsistencyChecks; }
+     /** If this chain is exclusively used for testing */
+-    bool IsTestChain() const { return m_chain_type != ChainType::MAIN; }
++    bool IsTestChain() const { return m_chain_type != ChainType::MAIN && m_chain_type != ChainType::LAB; }
+     /** If this chain allows time to be mocked */
+     bool IsMockableChain() const { return m_is_mockable_chain; }
+     uint64_t PruneAfterHeight() const { return nPruneAfterHeight; }
+@@ -159,6 +159,7 @@ public:
+     static std::unique_ptr<const CChainParams> Main();
+     static std::unique_ptr<const CChainParams> TestNet();
+     static std::unique_ptr<const CChainParams> TestNet4();
++    static std::unique_ptr<const CChainParams> Lab(bool fast);
+ 
+ protected:
+     CChainParams() = default;
+diff --git a/src/net_processing.cpp b/src/net_processing.cpp
+index 516684e..243cb51 100644
+--- a/src/net_processing.cpp
++++ b/src/net_processing.cpp
+@@ -98,6 +98,10 @@ TRACEPOINT_SEMAPHORE(net, misbehaving_connection);
+  *  Timeout = base + per_header * (expected number of headers) */
+ static constexpr auto HEADERS_DOWNLOAD_TIMEOUT_BASE = 15min;
+ static constexpr auto HEADERS_DOWNLOAD_TIMEOUT_PER_HEADER = 1ms;
++/** The same for chains where checking a header takes one RandomX hash. */
++static constexpr auto HEADERS_DOWNLOAD_TIMEOUT_PER_HEADER_RX = 200ms;
++/** Headers per message on RandomX chains, so that checking one message takes seconds, not minutes. */
++static constexpr uint32_t MAX_HEADERS_RESULTS_RX = 400;
+ /** How long to wait for a peer to respond to a getheaders request */
+ static constexpr auto HEADERS_RESPONSE_TIME{2min};
+ /** Protect at least this many outbound peers from disconnection due to slow/
+@@ -2021,7 +2025,11 @@ PeerManagerImpl::PeerManagerImpl(CConnman& connman, AddrMan& addrman,
+       m_mempool(pool),
+       m_txdownloadman(node::TxDownloadOptions{pool, m_rng, opts.deterministic_rng}),
+       m_warnings{warnings},
+-      m_opts{opts}
++      m_opts{[&] {
++          Options o{opts};
++          if (m_chainparams.GetConsensus().fPowRandomX) o.max_headers_result = std::min(o.max_headers_result, MAX_HEADERS_RESULTS_RX);
++          return o;
++      }()}
+ {
+     // While Erlay support is incomplete, it must be enabled explicitly via -txreconciliation.
+     // This argument can go away after Erlay support is complete.
+@@ -2701,6 +2709,7 @@ bool PeerManagerImpl::IsContinuationOfLowWorkHeadersSync(Peer& peer, CNode& pfro
+         auto result = peer.m_headers_sync->ProcessNextHeaders(headers, headers.size() == m_opts.max_headers_result);
+         // If it is a valid continuation, we should treat the existing getheaders request as responded to.
+         if (result.success) peer.m_last_getheaders_timestamp = {};
++        if (result.invalid_pow) Misbehaving(peer, "header with invalid proof of work");
+         if (result.request_more) {
+             auto locator = peer.m_headers_sync->NextHeadersRequestLocator();
+             // If we were instructed to ask for a locator, it should not be empty.
+@@ -5839,7 +5848,7 @@ bool PeerManagerImpl::SendMessages(CNode& node)
+                         (
+                          // Convert HEADERS_DOWNLOAD_TIMEOUT_PER_HEADER to microseconds before scaling
+                          // to maintain precision
+-                         std::chrono::microseconds{HEADERS_DOWNLOAD_TIMEOUT_PER_HEADER} *
++                         std::chrono::microseconds{consensusParams.fPowRandomX ? HEADERS_DOWNLOAD_TIMEOUT_PER_HEADER_RX : HEADERS_DOWNLOAD_TIMEOUT_PER_HEADER} *
+                          Ticks<std::chrono::seconds>(NodeClock::now() - m_chainman.m_best_header->Time()) / consensusParams.nPowTargetSpacing
+                         );
+                     nSyncStarted++;
+diff --git a/src/node/chainstate.cpp b/src/node/chainstate.cpp
+index ff3de29..dcd0b1d 100644
+--- a/src/node/chainstate.cpp
++++ b/src/node/chainstate.cpp
+@@ -248,7 +248,7 @@ ChainstateLoadResult VerifyLoadedChainstate(ChainstateManager& chainman, const C
+     for (auto& chainstate : chainman.m_chainstates) {
+         if (!is_coinsview_empty(*chainstate)) {
+             const CBlockIndex* tip = chainstate->m_chain.Tip();
+-            if (tip && tip->nTime > GetTime() + MAX_FUTURE_BLOCK_TIME) {
++            if (tip && tip->nTime > GetTime() + chainman.GetConsensus().nMaxFutureBlockTime) {
+                 return {ChainstateLoadStatus::FAILURE, _("The block database contains a block which appears to be from the future. "
+                                                          "This may be due to your computer's date and time being set incorrectly. "
+                                                          "Only rebuild the block database if you are sure that your computer's date and time are correct")};
+diff --git a/src/node/miner.cpp b/src/node/miner.cpp
+index 7ea8d10..4547445 100644
+--- a/src/node/miner.cpp
++++ b/src/node/miner.cpp
+@@ -176,8 +176,14 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock()
+     coinbaseTx.vout[0].scriptPubKey = m_options.coinbase_output_script;
+     // Block subsidy + fees
+     const CAmount block_reward{nFees + GetBlockSubsidy(nHeight, chainparams.GetConsensus())};
+-    coinbaseTx.vout[0].nValue = block_reward;
+-    coinbase_tx.block_reward_remaining = block_reward;
++    const std::vector<CTxOut> founding{GetFoundingOutputs(nHeight, chainparams.GetConsensus())};
++    CAmount miner_reward{block_reward};
++    for (const CTxOut& out : founding) {
++        miner_reward -= out.nValue;
++        coinbaseTx.vout.push_back(out);
++    }
++    coinbaseTx.vout[0].nValue = miner_reward;
++    coinbase_tx.block_reward_remaining = miner_reward;
+ 
+     // Start the coinbase scriptSig with the block height as required by BIP34.
+     // Mining clients are expected to append extra data to this prefix, so
+@@ -211,6 +217,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock()
+         Assert(witness_index >= 0 && static_cast<size_t>(witness_index) < final_coinbase->vout.size());
+         coinbase_tx.required_outputs.push_back(final_coinbase->vout[witness_index]);
+     }
++    for (const CTxOut& out : founding) coinbase_tx.required_outputs.push_back(out);
+ 
+     LogInfo("CreateNewBlock(): block weight: %u txs: %u fees: %ld sigops %d\n", GetBlockWeight(*pblock), nBlockTx, nFees, nBlockSigOpsCost);
+ 
+diff --git a/src/pow.cpp b/src/pow.cpp
+index 9a9f4e5..b085b25 100644
+--- a/src/pow.cpp
++++ b/src/pow.cpp
+@@ -11,9 +11,12 @@
+ #include <uint256.h>
+ #include <util/check.h>
+ 
++#include <algorithm>
++
+ unsigned int GetNextWorkRequired(const CBlockIndex* pindexLast, const CBlockHeader *pblock, const Consensus::Params& params)
+ {
+     assert(pindexLast != nullptr);
++    if (params.fPowRandomX) return AsertNextWork(pindexLast->nHeight, pindexLast->GetBlockTime(), params);
+     unsigned int nProofOfWorkLimit = UintToArith256(params.powLimit).GetCompact();
+ 
+     // Only change once per difficulty adjustment interval
+@@ -47,6 +50,38 @@ unsigned int GetNextWorkRequired(const CBlockIndex* pindexLast, const CBlockHead
+     return CalculateNextWorkRequired(pindexLast, pindexFirst->GetBlockTime(), params);
+ }
+ 
++unsigned int AsertNextWork(int64_t prev_height, int64_t prev_time, const Consensus::Params& params)
++{
++    // aserti3-2d: target = anchor_target * 2^((time since anchor - ideal time) / half life),
++    // in 16.16 fixed point with a cubic approximation of 2^x on [0, 1).
++    const arith_uint256 pow_limit{UintToArith256(params.powLimit)};
++    arith_uint256 anchor;
++    anchor.SetCompact(params.nAsertAnchorBits);
++
++    const int64_t offset{(prev_time - params.nAsertAnchorTime) - params.nPowTargetSpacing * prev_height};
++    const int64_t exponent{offset * 65536 / params.nAsertHalfLife};
++    const int64_t shifts{exponent >> 16};
++    const uint64_t frac{static_cast<uint64_t>(exponent & 0xffff)};
++    const uint32_t factor{static_cast<uint32_t>(65536 + ((195766423245049ULL * frac + 971821376ULL * frac * frac + 5127ULL * frac * frac * frac + (1ULL << 47)) >> 48))};
++
++    // factor has at most 17 bits. A compact target has at most 24 significant bits, so
++    // shifting it down first to make room never loses any of them.
++    const int bits{static_cast<int>(anchor.bits())};
++    const int room{std::max(0, bits + 17 - 256)};
++    arith_uint256 next{anchor >> room};
++    next *= factor;
++    const int64_t shift{shifts - 16 + room};
++    if (shift > 0) {
++        if (static_cast<int64_t>(next.bits()) + shift > 256) return pow_limit.GetCompact();
++        next <<= static_cast<unsigned int>(shift);
++    } else if (shift < 0) {
++        next = -shift >= 256 ? arith_uint256{0} : next >> static_cast<unsigned int>(-shift);
++    }
++    if (next == 0) return arith_uint256{1}.GetCompact();
++    if (next > pow_limit) next = pow_limit;
++    return next.GetCompact();
++}
++
+ unsigned int CalculateNextWorkRequired(const CBlockIndex* pindexLast, int64_t nFirstBlockTime, const Consensus::Params& params)
+ {
+     if (params.fPowNoRetargeting)
+@@ -140,6 +175,7 @@ bool PermittedDifficultyTransition(const Consensus::Params& params, int64_t heig
+ bool CheckProofOfWork(uint256 hash, unsigned int nBits, const Consensus::Params& params)
+ {
+     if (EnableFuzzDeterminism()) return (hash.data()[31] & 0x80) == 0;
++    if (params.fPowRandomX) return DeriveTarget(nBits, params.powLimit).has_value();
+     return CheckProofOfWorkImpl(hash, nBits, params);
+ }
+ 
+diff --git a/src/pow.h b/src/pow.h
+index 26004c4..68cc1c2 100644
+--- a/src/pow.h
++++ b/src/pow.h
+@@ -29,7 +29,17 @@ std::optional<arith_uint256> DeriveTarget(unsigned int nBits, uint256 pow_limit)
+ unsigned int GetNextWorkRequired(const CBlockIndex* pindexLast, const CBlockHeader *pblock, const Consensus::Params&);
+ unsigned int CalculateNextWorkRequired(const CBlockIndex* pindexLast, int64_t nFirstBlockTime, const Consensus::Params&);
+ 
+-/** Check whether a block hash satisfies the proof-of-work requirement specified by nBits */
++/**
++ * ASERT difficulty: target of the block after one with the given height and time.
++ * Depends only on the schedule since genesis, so it can be checked without a block index.
++ */
++unsigned int AsertNextWork(int64_t prev_height, int64_t prev_time, const Consensus::Params&);
++
++/**
++ * Check whether a block hash satisfies the proof-of-work requirement specified by nBits.
++ * On RandomX chains the block hash is not the proof of work. There this only checks that
++ * nBits is in range; the real check needs the previous headers and is done by rxpow::Check.
++ */
+ bool CheckProofOfWork(uint256 hash, unsigned int nBits, const Consensus::Params&);
+ bool CheckProofOfWorkImpl(uint256 hash, unsigned int nBits, const Consensus::Params&);
+ 
+diff --git a/src/rpc/mining.cpp b/src/rpc/mining.cpp
+index 043e11f..11861f0 100644
+--- a/src/rpc/mining.cpp
++++ b/src/rpc/mining.cpp
+@@ -25,6 +25,7 @@
+ #include <node/warnings.h>
+ #include <policy/ephemeral_policy.h>
+ #include <pow.h>
++#include <rxpow.h>
+ #include <rpc/blockchain.h>
+ #include <rpc/mining.h>
+ #include <rpc/server.h>
+@@ -139,7 +140,16 @@ static bool GenerateBlock(ChainstateManager& chainman, CBlock&& block, uint64_t&
+     block_out.reset();
+     block.hashMerkleRoot = BlockMerkleRoot(block);
+ 
+-    while (max_tries > 0 && block.nNonce < std::numeric_limits<uint32_t>::max() && !CheckProofOfWork(block.GetHash(), block.nBits, chainman.GetConsensus()) && !chainman.m_interrupt) {
++    const Consensus::Params& params{chainman.GetConsensus()};
++    uint256 rx_key;
++    if (params.fPowRandomX) {
++        rx_key = WITH_LOCK(cs_main, return rxpow::KeyForNext(CHECK_NONFATAL(chainman.m_blockman.LookupBlockIndex(block.hashPrevBlock)), params));
++    }
++    const auto solved{[&] {
++        return params.fPowRandomX ? rxpow::Check(block, rx_key, params) : CheckProofOfWork(block.GetHash(), block.nBits, params);
++    }};
++
++    while (max_tries > 0 && block.nNonce < std::numeric_limits<uint32_t>::max() && !solved() && !chainman.m_interrupt) {
+         ++block.nNonce;
+         --max_tries;
+     }
+@@ -697,6 +707,15 @@ static RPCHelpMan getblocktemplate()
+                 {RPCResult::Type::NUM, "height", "The height of the next block"},
+                 {RPCResult::Type::STR_HEX, "signet_challenge", /*optional=*/true, "Only on signet"},
+                 {RPCResult::Type::STR_HEX, "default_witness_commitment", /*optional=*/true, "a valid witness commitment for the unmodified block template"},
++                {RPCResult::Type::ARR, "coinbase_required_outputs", /*optional=*/true, "outputs the coinbase must contain; their value is already deducted from coinbasevalue",
++                {
++                    {RPCResult::Type::OBJ, "", "",
++                    {
++                        {RPCResult::Type::STR_HEX, "script", "the output script"},
++                        {RPCResult::Type::NUM, "value", "the minimum value in base units"},
++                    }},
++                }},
++                {RPCResult::Type::STR_HEX, "rx_key", /*optional=*/true, "RandomX key for this block, in the byte order passed to RandomX"},
+             }},
+         },
+         RPCExamples{
+@@ -1019,8 +1038,23 @@ static RPCHelpMan getblocktemplate()
+     }
+ 
+     if (auto coinbase{block_template->getCoinbaseTx()}; coinbase.required_outputs.size() > 0) {
+-        CHECK_NONFATAL(coinbase.required_outputs.size() == 1); // Only one output is currently expected
+-        result.pushKV("default_witness_commitment", HexStr(coinbase.required_outputs[0].scriptPubKey));
++        // CreateNewBlock puts the witness commitment first; every other output carries value.
++        UniValue required(UniValue::VARR);
++        for (const CTxOut& out : coinbase.required_outputs) {
++            if (out.nValue == 0) {
++                CHECK_NONFATAL(!result.exists("default_witness_commitment"));
++                result.pushKV("default_witness_commitment", HexStr(out.scriptPubKey));
++                continue;
++            }
++            UniValue entry(UniValue::VOBJ);
++            entry.pushKV("script", HexStr(out.scriptPubKey));
++            entry.pushKV("value", out.nValue);
++            required.push_back(std::move(entry));
++        }
++        if (!required.empty()) result.pushKV("coinbase_required_outputs", std::move(required));
++    }
++    if (consensusParams.fPowRandomX) {
++        result.pushKV("rx_key", HexStr(rxpow::KeyForNext(pindexPrev, consensusParams)));
+     }
+ 
+     return result;
+diff --git a/src/rxpow.cpp b/src/rxpow.cpp
+new file mode 100644
+index 0000000..7fb2033
+--- /dev/null
++++ b/src/rxpow.cpp
+@@ -0,0 +1,220 @@
++// Copyright (c) 2026-present The coinlab developers
++// Distributed under the MIT software license, see the accompanying
++// file COPYING or http://www.opensource.org/licenses/mit-license.php.
++
++#include <rxpow.h>
++
++#include <arith_uint256.h>
++#include <chain.h>
++#include <crypto/rx/src/randomx.h>
++#include <hash.h>
++#include <pow.h>
++#include <streams.h>
++#include <sync.h>
++#include <util/check.h>
++#include <util/hasher.h>
++
++#include <algorithm>
++#include <atomic>
++#include <deque>
++#include <list>
++#include <memory>
++#include <mutex>
++#include <new>
++#include <thread>
++#include <unordered_set>
++#include <vector>
++
++namespace rxpow {
++namespace {
++
++std::atomic<uint64_t> g_hash_count{0};
++
++/** One initialised key cache plus the virtual machines that were created for it. */
++class KeyCache
++{
++public:
++    explicit KeyCache(const uint256& key) : m_key{key} {}
++
++    ~KeyCache()
++    {
++        for (randomx_vm* vm : m_idle) randomx_destroy_vm(vm);
++        if (m_cache) randomx_release_cache(m_cache);
++    }
++
++    KeyCache(const KeyCache&) = delete;
++    KeyCache& operator=(const KeyCache&) = delete;
++
++    const uint256& Key() const { return m_key; }
++
++    uint256 Hash(std::span<const unsigned char> data)
++    {
++        std::call_once(m_once, [&] { Init(); });
++        randomx_vm* vm{Acquire()};
++        uint256 out;
++        randomx_calculate_hash(vm, data.data(), data.size(), out.data());
++        g_hash_count.fetch_add(1, std::memory_order_relaxed);
++        LOCK(m_mutex);
++        m_idle.push_back(vm);
++        return out;
++    }
++
++private:
++    void Init()
++    {
++        m_flags = randomx_get_flags();
++        m_cache = randomx_alloc_cache(m_flags);
++        if (!m_cache) {
++            // The platform refused executable memory; the interpreter gives the same result.
++            m_flags = static_cast<randomx_flags>(m_flags & ~RANDOMX_FLAG_JIT);
++            m_cache = randomx_alloc_cache(m_flags);
++        }
++        // Without the cache no block can be judged. Guessing would split the chain, so stop.
++        if (!m_cache) throw std::bad_alloc{};
++        randomx_init_cache(m_cache, m_key.data(), m_key.size());
++    }
++
++    randomx_vm* Acquire()
++    {
++        {
++            LOCK(m_mutex);
++            if (!m_idle.empty()) {
++                randomx_vm* vm{m_idle.back()};
++                m_idle.pop_back();
++                return vm;
++            }
++        }
++        randomx_vm* vm{randomx_create_vm(m_flags, m_cache, nullptr)};
++        if (!vm) vm = randomx_create_vm(static_cast<randomx_flags>(m_flags & ~RANDOMX_FLAG_JIT), m_cache, nullptr);
++        if (!vm) throw std::bad_alloc{};
++        return vm;
++    }
++
++    const uint256 m_key;
++    std::once_flag m_once;
++    randomx_flags m_flags{RANDOMX_FLAG_DEFAULT};
++    randomx_cache* m_cache{nullptr};
++    Mutex m_mutex;
++    std::vector<randomx_vm*> m_idle GUARDED_BY(m_mutex);
++};
++
++class Engine
++{
++public:
++    void Configure(size_t max_caches, int threads) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
++    {
++        LOCK(m_mutex);
++        m_max_caches = std::max<size_t>(1, max_caches);
++        m_threads = std::max(1, threads);
++        while (m_caches.size() > m_max_caches) m_caches.pop_back();
++    }
++
++    int Threads() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex) { return WITH_LOCK(m_mutex, return m_threads); }
++
++    std::shared_ptr<KeyCache> Get(const uint256& key) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
++    {
++        LOCK(m_mutex);
++        for (auto it = m_caches.begin(); it != m_caches.end(); ++it) {
++            if ((*it)->Key() == key) {
++                m_caches.splice(m_caches.begin(), m_caches, it);
++                return m_caches.front();
++            }
++        }
++        // Drop the least recently used entry first so that its memory can be reused.
++        while (m_caches.size() >= m_max_caches) m_caches.pop_back();
++        m_caches.push_front(std::make_shared<KeyCache>(key));
++        return m_caches.front();
++    }
++
++    bool Known(const uint256& id) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
++    {
++        return WITH_LOCK(m_mutex, return m_known.contains(id));
++    }
++
++    void Remember(const uint256& id) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
++    {
++        LOCK(m_mutex);
++        if (!m_known.insert(id).second) return;
++        m_known_order.push_back(id);
++        if (m_known_order.size() > MAX_KNOWN) {
++            m_known.erase(m_known_order.front());
++            m_known_order.pop_front();
++        }
++    }
++
++private:
++    static constexpr size_t MAX_KNOWN{20'000};
++
++    Mutex m_mutex;
++    size_t m_max_caches GUARDED_BY(m_mutex){2};
++    int m_threads GUARDED_BY(m_mutex){2};
++    std::list<std::shared_ptr<KeyCache>> m_caches GUARDED_BY(m_mutex);
++    std::unordered_set<uint256, SaltedUint256Hasher> m_known GUARDED_BY(m_mutex);
++    std::deque<uint256> m_known_order GUARDED_BY(m_mutex);
++};
++
++Engine& GetEngine()
++{
++    static Engine engine;
++    return engine;
++}
++
++} // namespace
++
++int64_t KeyHeight(int64_t height, const Consensus::Params& params)
++{
++    Assume(height >= 1);
++    const int64_t epoch{params.nRxKeyInterval};
++    const int64_t lag{params.nRxKeyLag};
++    if (height <= epoch + lag) return 0;
++    return (height - lag - 1) / epoch * epoch;
++}
++
++uint256 KeyForNext(const CBlockIndex* prev, const Consensus::Params& params)
++{
++    if (!prev) return uint256::ZERO;
++    const CBlockIndex* key_block{prev->GetAncestor(KeyHeight(prev->nHeight + 1, params))};
++    return Assert(key_block)->GetBlockHash();
++}
++
++uint256 Hash(const CBlockHeader& header, const uint256& key)
++{
++    DataStream ss{};
++    ss << header;
++    return GetEngine().Get(key)->Hash(MakeUCharSpan(ss));
++}
++
++bool Check(const CBlockHeader& header, const uint256& key, const Consensus::Params& params)
++{
++    if (!DeriveTarget(header.nBits, params.powLimit)) return false;
++    const uint256 id{(HashWriter{} << header.GetHash() << key).GetHash()};
++    if (GetEngine().Known(id)) return true;
++    if (!CheckProofOfWorkImpl(Hash(header, key), header.nBits, params)) return false;
++    GetEngine().Remember(id);
++    return true;
++}
++
++bool CheckMany(std::span<const Job> jobs, const Consensus::Params& params)
++{
++    std::atomic<size_t> next{0};
++    std::atomic<bool> ok{true};
++    const auto work{[&] {
++        while (ok.load(std::memory_order_relaxed)) {
++            const size_t i{next.fetch_add(1)};
++            if (i >= jobs.size()) return;
++            if (!Check(jobs[i].header, jobs[i].key, params)) ok = false;
++        }
++    }};
++    const size_t count{std::min<size_t>(jobs.size(), GetEngine().Threads())};
++    std::vector<std::thread> threads;
++    for (size_t i = 1; i < count; ++i) threads.emplace_back(work);
++    work();
++    for (auto& t : threads) t.join();
++    return ok;
++}
++
++void Configure(size_t max_caches, int threads) { GetEngine().Configure(max_caches, threads); }
++
++uint64_t HashCount() { return g_hash_count.load(); }
++
++} // namespace rxpow
+diff --git a/src/rxpow.h b/src/rxpow.h
+new file mode 100644
+index 0000000..2bcd875
+--- /dev/null
++++ b/src/rxpow.h
+@@ -0,0 +1,55 @@
++// Copyright (c) 2026-present The coinlab developers
++// Distributed under the MIT software license, see the accompanying
++// file COPYING or http://www.opensource.org/licenses/mit-license.php.
++
++#ifndef BITCOIN_RXPOW_H
++#define BITCOIN_RXPOW_H
++
++#include <consensus/params.h>
++#include <primitives/block.h>
++#include <uint256.h>
++
++#include <cstddef>
++#include <cstdint>
++#include <span>
++
++class CBlockIndex;
++
++/**
++ * Memory-hard proof of work (RandomX) for chains with Consensus::Params::fPowRandomX.
++ *
++ * The block id stays SHA256d of the 80 byte header. The proof of work is a
++ * separate RandomX hash of the same 80 bytes, keyed with the id of an earlier
++ * block. It can therefore only be checked once the previous headers are known.
++ */
++namespace rxpow {
++
++/** Height of the block whose id is the key for a block at `height` (height >= 1). */
++int64_t KeyHeight(int64_t height, const Consensus::Params& params);
++
++/** Key for a block that builds on `prev`. A null `prev` (genesis) gives the all-zero key. */
++uint256 KeyForNext(const CBlockIndex* prev, const Consensus::Params& params);
++
++/** RandomX hash of the serialized header. Thread safe, tens of milliseconds. */
++uint256 Hash(const CBlockHeader& header, const uint256& key);
++
++/** Whether the RandomX hash meets header.nBits. Successes are remembered. */
++bool Check(const CBlockHeader& header, const uint256& key, const Consensus::Params& params);
++
++struct Job {
++    CBlockHeader header;
++    uint256 key;
++};
++
++/** Check jobs on several threads, stopping at the first failure. Returns true if all passed. */
++bool CheckMany(std::span<const Job> jobs, const Consensus::Params& params);
++
++/** Number of 256 MiB key caches to keep (at least 1) and worker threads for CheckMany. */
++void Configure(size_t max_caches, int threads);
++
++/** Number of RandomX hashes computed so far, for tests. */
++uint64_t HashCount();
++
++} // namespace rxpow
++
++#endif // BITCOIN_RXPOW_H
+diff --git a/src/test/CMakeLists.txt b/src/test/CMakeLists.txt
+index 7d9dccb..946fa5d 100644
+--- a/src/test/CMakeLists.txt
++++ b/src/test/CMakeLists.txt
+@@ -54,6 +54,7 @@ add_executable(test_bitcoin
+   interfaces_tests.cpp
+   key_io_tests.cpp
+   key_tests.cpp
++  lab_tests.cpp
+   logging_tests.cpp
+   mempool_tests.cpp
+   merkle_tests.cpp
+diff --git a/src/test/lab_tests.cpp b/src/test/lab_tests.cpp
+new file mode 100644
+index 0000000..91e3c75
+--- /dev/null
++++ b/src/test/lab_tests.cpp
+@@ -0,0 +1,195 @@
++// Copyright (c) 2026-present The coinlab developers
++// Distributed under the MIT software license, see the accompanying
++// file COPYING or http://www.opensource.org/licenses/mit-license.php.
++
++#include <arith_uint256.h>
++#include <chain.h>
++#include <chainparams.h>
++#include <consensus/amount.h>
++#include <headerssync.h>
++#include <pow.h>
++#include <rxpow.h>
++#include <test/util/setup_common.h>
++#include <util/chaintype.h>
++#include <validation.h>
++
++#include <boost/test/unit_test.hpp>
++
++#include <utility>
++#include <vector>
++
++namespace {
++const Consensus::Params& Lab() { static const auto p{CChainParams::Lab(false)}; return p->GetConsensus(); }
++const CChainParams& Fast() { static const auto p{CChainParams::Lab(true)}; return *p; }
++
++/** A chain of valid labreg headers on top of genesis, one per 120 s. */
++std::vector<CBlockHeader> MineHeaders(int count)
++{
++    const auto& params{Fast().GetConsensus()};
++    std::vector<CBlockHeader> ret;
++    CBlockHeader prev{Fast().GenesisBlock().GetBlockHeader()};
++    for (int h = 1; h <= count; ++h) {
++        CBlockHeader next;
++        next.nVersion = 4;
++        next.hashPrevBlock = prev.GetHash();
++        next.nTime = prev.nTime + 120;
++        next.nBits = AsertNextWork(h - 1, prev.nTime, params);
++        while (!rxpow::Check(next, params.hashGenesisBlock, params)) ++next.nNonce;
++        ret.push_back(next);
++        prev = next;
++    }
++    return ret;
++}
++} // namespace
++
++BOOST_FIXTURE_TEST_SUITE(lab_tests, BasicTestingSetup)
++
++BOOST_AUTO_TEST_CASE(key_height)
++{
++    const auto& p{Lab()};
++    BOOST_CHECK_EQUAL(rxpow::KeyHeight(1, p), 0);
++    BOOST_CHECK_EQUAL(rxpow::KeyHeight(2048 + 64, p), 0);
++    BOOST_CHECK_EQUAL(rxpow::KeyHeight(2048 + 65, p), 2048);
++    BOOST_CHECK_EQUAL(rxpow::KeyHeight(4096 + 64, p), 2048);
++    BOOST_CHECK_EQUAL(rxpow::KeyHeight(4096 + 65, p), 4096);
++    for (int64_t h = 1; h < 20000; ++h) {
++        const int64_t k{rxpow::KeyHeight(h, p)};
++        BOOST_REQUIRE(k % 2048 == 0 && k < h && (k == 0 || h - k > 64) && h - k <= 2048 + 64);
++    }
++}
++
++BOOST_AUTO_TEST_CASE(supply)
++{
++    const auto& p{Lab()};
++    CAmount total{0}, founding{0};
++    // Within a period the subsidy is constant, so one sample per period is enough.
++    for (int period = 0; period < 70; ++period) {
++        const int64_t first{int64_t{period} * p.nSubsidyHalvingInterval};
++        const CAmount subsidy{GetBlockSubsidy(first, p)};
++        BOOST_CHECK_EQUAL(subsidy, GetBlockSubsidy(first + p.nSubsidyHalvingInterval - 1, p));
++        total += subsidy * (p.nSubsidyHalvingInterval - (period == 0)); // genesis pays nothing
++    }
++    for (int h : {1, 1000, 1'049'999}) BOOST_CHECK_EQUAL(GetFoundingOutputs(h, p).at(0).nValue, COIN / 2);
++    BOOST_CHECK(GetFoundingOutputs(0, p).empty());
++    BOOST_CHECK(GetFoundingOutputs(1'050'000, p).empty());
++    founding = CAmount{1'049'999} * (COIN / 2);
++    // Both numbers come from tools/supply.py.
++    BOOST_CHECK_EQUAL(total, 2'099'998'986'350'000);
++    BOOST_CHECK_EQUAL(founding, 52'499'950'000'000);
++    BOOST_CHECK(MoneyRange(total));
++}
++
++BOOST_AUTO_TEST_CASE(bitcoin_rules_unchanged)
++{
++    const auto main{CChainParams::Main()};
++    BOOST_CHECK(!main->GetConsensus().fPowRandomX);
++    BOOST_CHECK_EQUAL(GetBlockSubsidy(1, main->GetConsensus()), 50 * COIN);
++    BOOST_CHECK(GetFoundingOutputs(1, main->GetConsensus()).empty());
++    BOOST_CHECK_EQUAL(main->GetConsensus().nMaxFutureBlockTime, MAX_FUTURE_BLOCK_TIME);
++}
++
++BOOST_AUTO_TEST_CASE(asert)
++{
++    const auto& p{Lab()};
++    const int64_t t0{p.nAsertAnchorTime};
++    const auto target{[](uint32_t bits) { return arith_uint256{}.SetCompact(bits); }};
++    const arith_uint256 anchor{target(p.nAsertAnchorBits)};
++    // On schedule: unchanged. One half life early or late: exactly half or double.
++    BOOST_CHECK_EQUAL(AsertNextWork(0, t0, p), p.nAsertAnchorBits);
++    BOOST_CHECK_EQUAL(AsertNextWork(5000, t0 + 5000 * 120, p), p.nAsertAnchorBits);
++    BOOST_CHECK(target(AsertNextWork(5000, t0 + 5000 * 120 - 7200, p)) == anchor >> 1);
++    BOOST_CHECK(target(AsertNextWork(5000, t0 + 5000 * 120 + 7200, p)) == anchor << 1);
++    // Extremes stay inside (0, powLimit].
++    BOOST_CHECK_EQUAL(AsertNextWork(1, t0 + 100LL * 365 * 86400, p), UintToArith256(p.powLimit).GetCompact());
++    BOOST_CHECK(target(AsertNextWork(100'000'000, t0, p)) == arith_uint256{1});
++    // A later block never makes the next one harder.
++    arith_uint256 last{0};
++    for (int64_t dt = -40'000; dt < 40'000; dt += 7) {
++        const arith_uint256 next{target(AsertNextWork(5000, t0 + 5000 * 120 + dt, p))};
++        BOOST_REQUIRE(next >= last);
++        last = next;
++    }
++    // Reference values from tools/asert_ref.py (90 digit decimals). The cubic
++    // approximation may differ by about 0.01%.
++    for (const auto& [dt, ref] : std::vector<std::pair<int64_t, uint32_t>>{{1800, 0x1f4c1bf8}, {-1800, 0x1f35d13f}, {5000, 0x1f679197}, {-20000, 0x1f09550d}}) {
++        const double got{target(AsertNextWork(5000, t0 + 5000 * 120 + dt, p)).getdouble()};
++        BOOST_CHECK_CLOSE(got, target(ref).getdouble(), 0.02);
++    }
++}
++
++BOOST_AUTO_TEST_CASE(genesis_proof)
++{
++    for (const bool fast : {false, true}) {
++        const auto params{CChainParams::Lab(fast)};
++        const CBlockHeader header{params->GenesisBlock().GetBlockHeader()};
++        BOOST_CHECK(rxpow::Check(header, rxpow::KeyForNext(nullptr, params->GetConsensus()), params->GetConsensus()));
++        BOOST_CHECK_EQUAL(params->GenesisBlock().vtx.at(0)->GetValueOut(), 0);
++        BOOST_CHECK(params->GenesisBlock().vtx.at(0)->vout.at(0).scriptPubKey.IsUnspendable());
++    }
++    // Same value as tools/genesis.py, which does not use any node code.
++    const auto lab{CChainParams::Lab(false)};
++    BOOST_CHECK_EQUAL(rxpow::Hash(lab->GenesisBlock().GetBlockHeader(), uint256::ZERO).GetHex(), "0006b82c99438b3440a825d2d77b3c8e2c4d6e72da48f44ecbeb9cc167fc2588");
++}
++
++BOOST_AUTO_TEST_CASE(check_rejects_and_caches)
++{
++    const auto& p{Fast().GetConsensus()};
++    const auto chain{MineHeaders(3)};
++    const uint64_t before{rxpow::HashCount()};
++    BOOST_CHECK(rxpow::Check(chain[0], p.hashGenesisBlock, p));
++    BOOST_CHECK_EQUAL(rxpow::HashCount(), before); // remembered
++    CBlockHeader bad{chain[0]};
++    while (rxpow::Check(bad, p.hashGenesisBlock, p)) ++bad.nNonce;
++    BOOST_CHECK(!rxpow::CheckMany(std::vector<rxpow::Job>{{chain[1], p.hashGenesisBlock}, {bad, p.hashGenesisBlock}}, p));
++    BOOST_CHECK(rxpow::CheckMany(std::vector<rxpow::Job>{{chain[0], p.hashGenesisBlock}, {chain[1], p.hashGenesisBlock}, {chain[2], p.hashGenesisBlock}}, p));
++    bad.nBits = 0x2100ffff; // above powLimit
++    const uint64_t n{rxpow::HashCount()};
++    BOOST_CHECK(!rxpow::Check(bad, p.hashGenesisBlock, p));
++    BOOST_CHECK_EQUAL(rxpow::HashCount(), n); // refused before hashing
++}
++
++BOOST_AUTO_TEST_CASE(presync_rejects_invented_work)
++{
++    const auto& p{Fast().GetConsensus()};
++    const uint256 genesis_hash{p.hashGenesisBlock};
++    CBlockIndex start{Fast().GenesisBlock().GetBlockHeader()};
++    start.phashBlock = &genesis_hash;
++    start.nChainWork = GetBlockProof(start);
++    const arith_uint256 unreachable{~arith_uint256{0}};
++    const HeadersSyncParams sync{.commitment_period = 275, .redownload_buffer_size = 7017};
++
++    // Correct difficulty values and links, but nobody looked for a nonce. Half of these
++    // pass by luck at this difficulty, so with 1/64 sampling 4000 headers leave a
++    // chance of about (1 - 1/128)^4000 < 1e-13 to get through.
++    std::vector<CBlockHeader> fake;
++    CBlockHeader prev{Fast().GenesisBlock().GetBlockHeader()};
++    for (int h = 1; h <= 2000; ++h) {
++        CBlockHeader next;
++        next.nVersion = 4;
++        next.hashPrevBlock = prev.GetHash();
++        next.nTime = prev.nTime + 120;
++        next.nBits = AsertNextWork(h - 1, prev.nTime, p);
++        next.nNonce = h;
++        fake.push_back(next);
++        prev = next;
++    }
++    SetMockTime(prev.nTime + 1);
++    bool caught{false};
++    for (int round = 0; round < 2 && !caught; ++round) {
++        HeadersSyncState state{0, p, sync, start, unreachable};
++        const auto result{state.ProcessNextHeaders(fake, true)};
++        caught = result.invalid_pow && !result.success;
++    }
++    BOOST_CHECK(caught);
++
++    // A wrong difficulty value is refused without any hashing.
++    HeadersSyncState state{0, p, sync, start, unreachable};
++    std::vector<CBlockHeader> wrong{fake.begin(), fake.begin() + 1};
++    wrong[0].nBits = 0x1f00ffff;
++    const uint64_t n{rxpow::HashCount()};
++    BOOST_CHECK(!state.ProcessNextHeaders(wrong, true).success);
++    BOOST_CHECK_EQUAL(rxpow::HashCount(), n);
++    SetMockTime(0);
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/src/util/chaintype.cpp b/src/util/chaintype.cpp
+index 5059ff7..7575ce7 100644
+--- a/src/util/chaintype.cpp
++++ b/src/util/chaintype.cpp
+@@ -21,6 +21,10 @@ std::string ChainTypeToString(ChainType chain)
+         return "signet";
+     case ChainType::REGTEST:
+         return "regtest";
++    case ChainType::LAB:
++        return "lab";
++    case ChainType::LABREG:
++        return "labreg";
+     }
+     assert(false);
+ }
+@@ -37,6 +41,10 @@ std::optional<ChainType> ChainTypeFromString(std::string_view chain)
+         return ChainType::SIGNET;
+     } else if (chain == "regtest") {
+         return ChainType::REGTEST;
++    } else if (chain == "lab") {
++        return ChainType::LAB;
++    } else if (chain == "labreg") {
++        return ChainType::LABREG;
+     } else {
+         return std::nullopt;
+     }
+diff --git a/src/util/chaintype.h b/src/util/chaintype.h
+index 3b246ea..8fa6de3 100644
+--- a/src/util/chaintype.h
++++ b/src/util/chaintype.h
+@@ -14,6 +14,8 @@ enum class ChainType {
+     SIGNET,
+     REGTEST,
+     TESTNET4,
++    LAB,
++    LABREG,
+ };
+ 
+ std::string ChainTypeToString(ChainType chain);
+diff --git a/src/validation.cpp b/src/validation.cpp
+index d3cabe4..4b45238 100644
+--- a/src/validation.cpp
++++ b/src/validation.cpp
+@@ -37,6 +37,7 @@
+ #include <policy/settings.h>
+ #include <policy/truc_policy.h>
+ #include <pow.h>
++#include <rxpow.h>
+ #include <primitives/block.h>
+ #include <primitives/transaction.h>
+ #include <random.h>
+@@ -1847,12 +1848,24 @@ CAmount GetBlockSubsidy(int nHeight, const Consensus::Params& consensusParams)
+     if (halvings >= 64)
+         return 0;
+ 
+-    CAmount nSubsidy = 50 * COIN;
+-    // Subsidy is cut in half every 210,000 blocks which will occur approximately every 4 years.
++    CAmount nSubsidy = consensusParams.nInitialSubsidy;
++    // Subsidy is cut in half every nSubsidyHalvingInterval blocks, approximately every 4 years.
+     nSubsidy >>= halvings;
+     return nSubsidy;
+ }
+ 
++std::vector<CTxOut> GetFoundingOutputs(int nHeight, const Consensus::Params& consensusParams)
++{
++    std::vector<CTxOut> ret;
++    if (nHeight < 1 || nHeight > consensusParams.nFoundingLastHeight) return ret;
++    const CAmount subsidy{GetBlockSubsidy(nHeight, consensusParams)};
++    for (const auto& out : consensusParams.vFoundingOutputs) {
++        const CAmount value{subsidy * out.bps / 10000};
++        if (value > 0) ret.emplace_back(value, CScript(out.script.begin(), out.script.end()));
++    }
++    return ret;
++}
++
+ CoinsViews::CoinsViews(DBParams db_params, CoinsViewOptions options)
+     : m_dbview{std::move(db_params), std::move(options)},
+       m_catcherview(&m_dbview) {}
+@@ -2615,6 +2628,16 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state,
+         state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cb-amount",
+                       strprintf("coinbase pays too much (actual=%d vs limit=%d)", block.vtx[0]->GetValueOut(), blockReward));
+     }
++    if (state.IsValid()) {
++        const auto& vout{block.vtx[0]->vout};
++        for (const CTxOut& required : GetFoundingOutputs(pindex->nHeight, params.GetConsensus())) {
++            if (std::ranges::none_of(vout, [&](const CTxOut& out) { return out.scriptPubKey == required.scriptPubKey && out.nValue >= required.nValue; })) {
++                state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cb-founding",
++                              strprintf("coinbase lacks a required output of %d", required.nValue));
++                break;
++            }
++        }
++    }
+     if (control) {
+         auto parallel_result = control->Complete();
+         if (parallel_result.has_value() && state.IsValid()) {
+@@ -4153,7 +4176,7 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidatio
+     }
+ 
+     // Check timestamp
+-    if (block.Time() > NodeClock::now() + std::chrono::seconds{MAX_FUTURE_BLOCK_TIME}) {
++    if (block.Time() > NodeClock::now() + std::chrono::seconds{consensusParams.nMaxFutureBlockTime}) {
+         return state.Invalid(BlockValidationResult::BLOCK_TIME_FUTURE, "time-too-new", "block timestamp too far in the future");
+     }
+ 
+@@ -4273,6 +4296,12 @@ bool ChainstateManager::AcceptBlockHeader(const CBlockHeader& block, BlockValida
+             LogDebug(BCLog::VALIDATION, "%s: Consensus::ContextualCheckBlockHeader: %s, %s\n", __func__, hash.ToString(), state.ToString());
+             return false;
+         }
++        // Last, because it is by far the most expensive check. Normally answered from
++        // the results of PrecheckHeadersPoW.
++        if (GetConsensus().fPowRandomX && !rxpow::Check(block, rxpow::KeyForNext(pindexPrev, GetConsensus()), GetConsensus())) {
++            LogDebug(BCLog::VALIDATION, "%s: RandomX proof of work failed: %s\n", __func__, hash.ToString());
++            return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "high-hash", "proof of work failed");
++        }
+     }
+     if (!min_pow_checked) {
+         LogDebug(BCLog::VALIDATION, "%s: not adding new block header %s, missing anti-dos proof-of-work validation\n", __func__, hash.ToString());
+@@ -4286,10 +4315,49 @@ bool ChainstateManager::AcceptBlockHeader(const CBlockHeader& block, BlockValida
+     return true;
+ }
+ 
++void ChainstateManager::PrecheckHeadersPoW(std::span<const CBlockHeader> headers)
++{
++    AssertLockNotHeld(cs_main);
++    const Consensus::Params& params{GetConsensus()};
++    if (!params.fPowRandomX) return;
++
++    const CBlockIndex* base{nullptr};
++    {
++        LOCK(cs_main);
++        while (!headers.empty() && m_blockman.LookupBlockIndex(headers.front().GetHash())) headers = headers.subspan(1);
++        if (headers.empty()) return;
++        base = m_blockman.LookupBlockIndex(headers.front().hashPrevBlock);
++        if (!base || base->nStatus & BLOCK_FAILED_VALID) return;
++    }
++
++    // Stop at the first header that fails a cheap rule: AcceptBlockHeader will reject it
++    // there too, so nothing after it is worth a hash.
++    const int64_t max_time{TicksSinceEpoch<std::chrono::seconds>(NodeClock::now()) + params.nMaxFutureBlockTime};
++    std::vector<rxpow::Job> jobs;
++    std::vector<uint256> hashes;
++    jobs.reserve(headers.size());
++    hashes.reserve(headers.size());
++    int64_t prev_height{base->nHeight};
++    int64_t prev_time{base->GetBlockTime()};
++    for (const CBlockHeader& header : headers) {
++        if (!hashes.empty() && header.hashPrevBlock != hashes.back()) break;
++        if (header.nBits != AsertNextWork(prev_height, prev_time, params) || header.GetBlockTime() > max_time) break;
++        const int64_t key_height{rxpow::KeyHeight(prev_height + 1, params)};
++        const uint256 key{key_height <= base->nHeight ? base->GetAncestor(key_height)->GetBlockHash()
++                                                      : hashes.at(key_height - base->nHeight - 1)};
++        jobs.push_back({header, key});
++        hashes.push_back(header.GetHash());
++        ++prev_height;
++        prev_time = header.GetBlockTime();
++    }
++    (void)rxpow::CheckMany(jobs, params);
++}
++
+ // Exposed wrapper for AcceptBlockHeader
+ bool ChainstateManager::ProcessNewBlockHeaders(std::span<const CBlockHeader> headers, bool min_pow_checked, BlockValidationState& state, const CBlockIndex** ppindex)
+ {
+     AssertLockNotHeld(cs_main);
++    PrecheckHeadersPoW(headers);
+     {
+         LOCK(cs_main);
+         for (const CBlockHeader& header : headers) {
+@@ -4446,6 +4514,8 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
+ bool ChainstateManager::ProcessNewBlock(const std::shared_ptr<const CBlock>& block, bool force_processing, bool min_pow_checked, bool* new_block)
+ {
+     AssertLockNotHeld(cs_main);
++    const CBlockHeader new_header{*block};
++    PrecheckHeadersPoW({&new_header, 1});
+ 
+     {
+         CBlockIndex *pindex = nullptr;
+@@ -4555,6 +4625,12 @@ BlockValidationState TestBlockValidity(
+         return state;
+     }
+ 
++    if (const auto& params{chainstate.m_chainman.GetConsensus()};
++        check_pow && params.fPowRandomX && !rxpow::Check(block, rxpow::KeyForNext(tip, params), params)) {
++        state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "high-hash", "proof of work failed");
++        return state;
++    }
++
+     if (!ContextualCheckBlock(block, state, chainstate.m_chainman, tip)) {
+         if (state.IsValid()) NONFATAL_UNREACHABLE();
+         return state;
+diff --git a/src/validation.h b/src/validation.h
+index 7aeaafe..e6dfe38 100644
+--- a/src/validation.h
++++ b/src/validation.h
+@@ -101,6 +101,9 @@ extern const std::vector<std::string> CHECKLEVEL_DOC;
+ 
+ CAmount GetBlockSubsidy(int nHeight, const Consensus::Params& consensusParams);
+ 
++/** Outputs the coinbase at this height must contain (empty on chains without founding outputs). */
++std::vector<CTxOut> GetFoundingOutputs(int nHeight, const Consensus::Params& consensusParams);
++
+ bool FatalError(kernel::Notifications& notifications, BlockValidationState& state, const bilingual_str& message);
+ 
+ /** Prune block files up to a given height */
+@@ -964,6 +967,10 @@ private:
+      * block index (permanent memory storage), indicating that the header is
+      * known to be part of a sufficiently high-work chain (anti-dos check).
+      */
++    /** On RandomX chains, verify the proof of work of new headers before cs_main is taken.
++     *  Only fills the cache used by AcceptBlockHeader, which stays the one to decide. */
++    void PrecheckHeadersPoW(std::span<const CBlockHeader> headers) LOCKS_EXCLUDED(::cs_main);
++
+     bool AcceptBlockHeader(
+         const CBlockHeader& block,
+         BlockValidationState& state,
+diff --git a/src/wallet/walletutil.cpp b/src/wallet/walletutil.cpp
+index 93d4b1a..b11b048 100644
+--- a/src/wallet/walletutil.cpp
++++ b/src/wallet/walletutil.cpp
+@@ -68,7 +68,8 @@ WalletDescriptor GenerateWalletDescriptor(const CExtPubKey& master_key, const Ou
+     assert(!desc_prefix.empty());
+ 
+     // Mainnet derives at 0', testnet and regtest derive at 1'
+-    if (Params().IsTestChain()) {
++    // lab has no registered coin type yet, so it must not share Bitcoin's 0' branch.
++    if (Params().IsTestChain() || Params().GetConsensus().fPowRandomX) {
+         desc_prefix += "/1h";
+     } else {
+         desc_prefix += "/0h";
+-- 
+2.43.0
+

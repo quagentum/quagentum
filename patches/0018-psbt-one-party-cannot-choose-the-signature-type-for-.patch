@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Thu, 17 Dec 2026 14:42:31 +0000
+Subject: [PATCH 18/46] psbt: one party cannot choose the signature type for
+ everyone
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/psbt.cpp | 46 +++++++++++++++++++++++++++-------------------
+ 1 file changed, 27 insertions(+), 19 deletions(-)
+
+diff --git a/src/psbt.cpp b/src/psbt.cpp
+index c7d5313..19aa739 100644
+--- a/src/psbt.cpp
++++ b/src/psbt.cpp
+@@ -61,26 +61,34 @@ static void ResolveP2MR(PartiallySignedTransaction& merged, const PartiallySigne
+                 }
+             }
+         }
+-        // A sighash field that no valid signature agrees with would make all of them useless.
+-        if (input.sighash_type && input.sighash_type != SIGHASH_DEFAULT) {
+-            bool agrees{false}, is_default{false};
+-            for (const auto& [_, script] : input.m_p2mr_leaves) {
+-                const auto leaf{ParseP2MRLeaf(script)};
+-                if (!leaf) continue;
+-                const uint256 leaf_hash{ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, script)};
+-                for (const auto& check : leaf->checks) {
+-                    const auto look{[&](const auto& sigs, const auto& key) {
+-                        const auto it{sigs.find(key)};
+-                        if (it == sigs.end() || !CheckP2MRSignature(checker, check, leaf_hash, it->second)) return;
+-                        // All schemes have signatures of even size, and one more byte if the type is not the default.
+-                        if (it->second.size() % 2 == 0) is_default = true;
+-                        else if (it->second.back() == *input.sighash_type) agrees = true;
+-                    }};
+-                    if (check.scheme) look(input.m_pq_sigs, std::make_pair(check.pubkey, leaf_hash));
+-                    else look(input.m_tap_script_sigs, std::make_pair(XOnlyPubKey{check.pubkey}, leaf_hash));
+-                }
++        // Only signatures of one type can be used together, and the sighash field says which. Take the type that the
++        // most keys have validly signed with, so that a single party cannot make everyone else's signatures useless.
++        std::map<int, std::set<std::vector<unsigned char>>> signers;
++        for (const auto& [_, script] : input.m_p2mr_leaves) {
++            const auto leaf{ParseP2MRLeaf(script)};
++            if (!leaf) continue;
++            const uint256 leaf_hash{ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, script)};
++            for (const auto& check : leaf->checks) {
++                const auto count{[&](const auto& sigs, const auto& key) {
++                    const auto it{sigs.find(key)};
++                    if (it == sigs.end() || !CheckP2MRSignature(checker, check, leaf_hash, it->second)) return;
++                    // All schemes have signatures of even size, and one more byte if the type is not the default.
++                    const int type{it->second.size() % 2 == 0 ? int{SIGHASH_DEFAULT} : int{it->second.back()}};
++                    signers[type].emplace(check.pubkey.begin(), check.pubkey.end());
++                }};
++                if (check.scheme) count(input.m_pq_sigs, std::make_pair(check.pubkey, leaf_hash));
++                else count(input.m_tap_script_sigs, std::make_pair(XOnlyPubKey{check.pubkey}, leaf_hash));
++            }
++        }
++        if (!signers.empty()) {
++            const int current{input.sighash_type.value_or(SIGHASH_DEFAULT)};
++            int best{SIGHASH_DEFAULT}; // wins a tie, then the type the field already has
++            if (signers[current].size() > signers[best].size()) best = current;
++            for (const auto& [type, keys] : signers) {
++                if (keys.size() > signers[best].size()) best = type;
+             }
+-            if (is_default && !agrees) input.sighash_type.reset();
++            if (best == SIGHASH_DEFAULT) input.sighash_type.reset();
++            else if (best != current && (current != SIGHASH_DEFAULT || signers[best].size() > 1)) input.sighash_type = best;
+         }
+         if (PSBTInputSigned(input) && !PSBTInputSignedAndVerified(merged, i, &txdata)) {
+             input.final_script_sig = theirs.final_script_sig;
+-- 
+2.43.0
+

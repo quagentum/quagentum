@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Thu, 17 Dec 2026 05:22:48 +0000
+Subject: [PATCH 12/46] coinlab-pq: refuse over-long requests and keep them in
+ one wiped buffer
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/coinlab-pq.cpp | 19 ++++++++++++++-----
+ 1 file changed, 14 insertions(+), 5 deletions(-)
+
+diff --git a/src/coinlab-pq.cpp b/src/coinlab-pq.cpp
+index 22868c1..aa25280 100644
+--- a/src/coinlab-pq.cpp
++++ b/src/coinlab-pq.cpp
+@@ -28,7 +28,7 @@ struct Args : std::vector<Bytes> {
+     ~Args() { for (Bytes& b : *this) memory_cleanse(b.data(), b.size()); }
+ };
+ 
+-static bool Handle(const std::string& line, std::string& out)
++static bool Handle(std::string_view line, std::string& out)
+ {
+     std::vector<std::string_view> w; // views, so that there is no second copy to wipe
+     for (std::string_view rest{line}; !rest.empty();) {
+@@ -61,12 +61,16 @@ static bool Handle(const std::string& line, std::string& out)
+     return true;
+ }
+ 
++/** Longest request. The largest one, an SLH-DSA verification, is about 16,000 characters. */
++static constexpr std::streamsize MAX_LINE{1 << 16};
++
+ int main()
+ {
+-    std::string line, out;
+-    line.reserve(1 << 16); // growing would leave copies behind
+-    while (std::getline(std::cin, line)) {
+-        const bool ok{Handle(line, out)};
++    // A fixed buffer: a string that grows would leave copies of the seeds behind.
++    std::vector<char, secure_allocator<char>> line(MAX_LINE);
++    std::string out;
++    while (std::cin.getline(line.data(), line.size())) {
++        const bool ok{Handle(std::string_view{line.data()}, out)};
+         memory_cleanse(line.data(), line.size());
+         if (!ok) {
+             std::cout << "error" << std::endl;
+@@ -74,4 +78,9 @@ int main()
+         }
+         std::cout << out << std::endl;
+     }
++    // getline also fails, without reaching the end, when a line is too long.
++    if (!std::cin.eof()) {
++        std::cout << "error" << std::endl;
++        return 1;
++    }
+ }
+-- 
+2.43.0
+

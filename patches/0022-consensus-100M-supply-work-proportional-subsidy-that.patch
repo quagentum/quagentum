@@ -1,0 +1,506 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Sat, 19 Dec 2026 07:34:37 +0000
+Subject: [PATCH 22/46] consensus: 100M supply, work-proportional subsidy that
+ shrinks with the coins issued
+
+Subsidy = min(cap, work * unit / unit work) * (supply - issued) / supply, integers only.
+The issued amount lives on the block index like nChainWork and is rebuilt at start.
+Bitcoin's own chains keep their halving rule. GetWorkSubsidy is checked against
+tools/emission_ref.py.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/chain.h                                |  4 ++
+ src/consensus/amount.h                     |  2 +-
+ src/consensus/params.h                     |  7 +++
+ src/index/coinstatsindex.cpp               |  3 +-
+ src/ipc/capnp/mining.capnp                 |  2 +-
+ src/kernel/chainparams.cpp                 | 18 ++++--
+ src/node/blockstorage.cpp                  |  2 +
+ src/node/miner.cpp                         |  7 ++-
+ src/pow.cpp                                | 24 ++++++++
+ src/pow.h                                  | 10 ++++
+ src/rpc/blockchain.cpp                     |  5 +-
+ src/rpc/mining.cpp                         |  2 +-
+ src/test/data/tx_invalid.json              |  4 +-
+ src/test/data/tx_valid.json                |  4 +-
+ src/test/lab_tests.cpp                     | 67 ++++++++++++++++------
+ src/validation.cpp                         | 16 ++++--
+ src/validation.h                           |  5 +-
+ test/functional/test_framework/messages.py |  4 +-
+ 18 files changed, 142 insertions(+), 44 deletions(-)
+
+diff --git a/src/chain.h b/src/chain.h
+index a64fe70..012f1c2 100644
+--- a/src/chain.h
++++ b/src/chain.h
+@@ -117,6 +117,10 @@ public:
+     //! (memory only) Total amount of work (expected number of hashes) in the chain up to and including this block
+     arith_uint256 nChainWork{};
+ 
++    //! (memory only) Sum of the subsidies that the blocks of this chain could claim, up to and including
++    //! this block. Follows from the headers alone, like nChainWork. Stays 0 without a work-proportional subsidy.
++    int64_t nChainIssued{0};
++
+     //! Number of transactions in this block. This will be nonzero if the block
+     //! reached the VALID_TRANSACTIONS level, and zero otherwise.
+     //! Note: in a potential headers-first mode, this number cannot be relied upon
+diff --git a/src/consensus/amount.h b/src/consensus/amount.h
+index 2a65a83..2599133 100644
+--- a/src/consensus/amount.h
++++ b/src/consensus/amount.h
+@@ -23,7 +23,7 @@ static constexpr CAmount COIN = 100000000;
+  * critical; in unusual circumstances like a(nother) overflow bug that allowed
+  * for the creation of coins out of thin air modification could lead to a fork.
+  * */
+-static constexpr CAmount MAX_MONEY = 21000000 * COIN;
++static constexpr CAmount MAX_MONEY = 100000000 * COIN;
+ inline bool MoneyRange(const CAmount& nValue) { return (nValue >= 0 && nValue <= MAX_MONEY); }
+ 
+ #endif // BITCOIN_CONSENSUS_AMOUNT_H
+diff --git a/src/consensus/params.h b/src/consensus/params.h
+index 0d8e094..b7c853c 100644
+--- a/src/consensus/params.h
++++ b/src/consensus/params.h
+@@ -86,6 +86,13 @@ struct Params {
+     int nSubsidyHalvingInterval;
+     /** Subsidy of the first halving period, in base units. */
+     int64_t nInitialSubsidy{50 * 100'000'000LL};
++    /** Work-proportional subsidy (see GetWorkSubsidy), used instead of the two values above if
++     *  nMaxSupply is positive: nSubsidyUnit base units for every nSubsidyUnitWork expected hashes,
++     *  at most nMaxBlockSubsidy, scaled by the share of nMaxSupply that is not issued yet. */
++    int64_t nMaxSupply{0};
++    int64_t nMaxBlockSubsidy{0};
++    int64_t nSubsidyUnit{0};
++    int64_t nSubsidyUnitWork{0};
+     /** Maximum number of seconds a block may be ahead of our clock. */
+     int64_t nMaxFutureBlockTime{2 * 60 * 60};
+ 
+diff --git a/src/index/coinstatsindex.cpp b/src/index/coinstatsindex.cpp
+index 319ffca..96c7171 100644
+--- a/src/index/coinstatsindex.cpp
++++ b/src/index/coinstatsindex.cpp
+@@ -108,7 +108,8 @@ CoinStatsIndex::CoinStatsIndex(std::unique_ptr<interfaces::Chain> chain, size_t
+ 
+ bool CoinStatsIndex::CustomAppend(const interfaces::BlockInfo& block)
+ {
+-    const CAmount block_subsidy{GetBlockSubsidy(block.height, Params().GetConsensus())};
++    const CBlockIndex& index{*Assert(WITH_LOCK(::cs_main, return m_chainstate->m_blockman.LookupBlockIndex(block.hash)))};
++    const CAmount block_subsidy{GetNextBlockSubsidy(index.pprev, index.nBits, Params().GetConsensus())};
+     m_total_subsidy += block_subsidy;
+ 
+     // Ignore genesis block
+diff --git a/src/ipc/capnp/mining.capnp b/src/ipc/capnp/mining.capnp
+index 64cad4d..e4aab0d 100644
+--- a/src/ipc/capnp/mining.capnp
++++ b/src/ipc/capnp/mining.capnp
+@@ -12,7 +12,7 @@ using Proxy = import "/mp/proxy.capnp";
+ $Proxy.include("interfaces/mining.h");
+ $Proxy.includeTypes("ipc/capnp/mining-types.h");
+ 
+-const maxMoney :Int64 = 2100000000000000;
++const maxMoney :Int64 = 10000000000000000;
+ const maxDouble :Float64 = 1.7976931348623157e308;
+ const defaultBlockReservedWeight :UInt32 = 8000;
+ const defaultCoinbaseOutputMaxAdditionalSigops :UInt32 = 400;
+diff --git a/src/kernel/chainparams.cpp b/src/kernel/chainparams.cpp
+index 6b7fb49..53964ba 100644
+--- a/src/kernel/chainparams.cpp
++++ b/src/kernel/chainparams.cpp
+@@ -710,10 +710,15 @@ public:
+         consensus.SegwitHeight = 0;
+         consensus.MinBIP9WarningHeight = 0;
+ 
+-        // 10 coins per block. 1,050,000 blocks of 120 s is the same period as Bitcoin's
+-        // 210,000 blocks of 600 s and keeps the total just below MAX_MONEY.
+-        consensus.nInitialSubsidy = 10 * COIN;
+-        consensus.nSubsidyHalvingInterval = fast ? 300 : 1'050'000;
++        // At most 100,000,000 coins. One coin for 72,000,000 hashes at the start (10,000 H/s for two
++        // hours), and less and less as coins are issued. The cap per block makes the first half take
++        // a year (262,800 blocks) or longer. labreg: 5 coins per hash and a supply that runs low soon.
++        consensus.nMaxSupply = (fast ? 10'000 : 100'000'000) * COIN;
++        consensus.nMaxBlockSubsidy = fast ? 20 * COIN : 26'375'428'708;
++        consensus.nSubsidyUnit = fast ? 5 * COIN : COIN;
++        consensus.nSubsidyUnitWork = fast ? 1 : 72'000'000;
++        consensus.nInitialSubsidy = 0;             // not used: the subsidy follows the work
++        consensus.nSubsidyHalvingInterval = 1;     // not used
+         consensus.nPowTargetSpacing = 120;
+         consensus.nPowTargetTimespan = 120; // not used: ASERT adjusts every block
+         consensus.nMaxFutureBlockTime = 600;
+@@ -726,11 +731,11 @@ public:
+ 
+         consensus.fPostQuantum = true;
+ 
+-        // 5% of the subsidy until the first halving, to a new address in every one of 48
++        // 5% of the subsidy for the first four years, to a new address in every one of 48
+         // periods (lab: about a month each). The keys are derived from a public string (see
+         // tools/founding.py), so they are worthless outside of this test network.
+         consensus.nFoundingRotation = fast ? 50 : 21'875;
+-        consensus.nFoundingLastHeight = consensus.nSubsidyHalvingInterval - 1;
++        consensus.nFoundingLastHeight = fast ? 299 : 1'049'999;
+         assert(consensus.nFoundingRotation > 0); // GetFoundingOutputs divides by it
+         Consensus::Params::FoundingOutput founding{.scripts = {}, .bps = 500};
+         for (const uint256& root : LAB_FOUNDING_ROOTS) {
+@@ -750,6 +755,7 @@ public:
+             total_bps += out.bps;
+         }
+         assert(total_bps < 10000);
++        assert(consensus.nMaxSupply <= MAX_MONEY && !consensus.fPowAllowMinDifficultyBlocks);
+         assert(consensus.nAsertHalfLife > 0 && consensus.nRxKeyInterval > consensus.nRxKeyLag && consensus.nRxKeyLag > 0);
+ 
+         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
+diff --git a/src/node/blockstorage.cpp b/src/node/blockstorage.cpp
+index 196a1d1..e728e9d 100644
+--- a/src/node/blockstorage.cpp
++++ b/src/node/blockstorage.cpp
+@@ -245,6 +245,7 @@ CBlockIndex* BlockManager::AddToBlockIndex(const CBlockHeader& block, CBlockInde
+     }
+     pindexNew->nTimeMax = (pindexNew->pprev ? std::max(pindexNew->pprev->nTimeMax, pindexNew->nTime) : pindexNew->nTime);
+     pindexNew->nChainWork = (pindexNew->pprev ? pindexNew->pprev->nChainWork : 0) + GetBlockProof(*pindexNew);
++    pindexNew->nChainIssued = GetChainIssued(pindexNew->pprev, pindexNew->nBits, GetConsensus());
+     pindexNew->RaiseValidity(BLOCK_VALID_TREE);
+     if (best_header == nullptr || best_header->nChainWork < pindexNew->nChainWork) {
+         best_header = pindexNew;
+@@ -465,6 +466,7 @@ bool BlockManager::LoadBlockIndex(const std::optional<uint256>& snapshot_blockha
+         }
+         previous_index = pindex;
+         pindex->nChainWork = (pindex->pprev ? pindex->pprev->nChainWork : 0) + GetBlockProof(*pindex);
++        pindex->nChainIssued = GetChainIssued(pindex->pprev, pindex->nBits, GetConsensus());
+         pindex->nTimeMax = (pindex->pprev ? std::max(pindex->pprev->nTimeMax, pindex->nTime) : pindex->nTime);
+ 
+         // We can link the chain of blocks for which we've received transactions at some point, or
+diff --git a/src/node/miner.cpp b/src/node/miner.cpp
+index 4547445..3880dd1 100644
+--- a/src/node/miner.cpp
++++ b/src/node/miner.cpp
+@@ -175,8 +175,11 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock()
+     coinbaseTx.vout.resize(1);
+     coinbaseTx.vout[0].scriptPubKey = m_options.coinbase_output_script;
+     // Block subsidy + fees
+-    const CAmount block_reward{nFees + GetBlockSubsidy(nHeight, chainparams.GetConsensus())};
+-    const std::vector<CTxOut> founding{GetFoundingOutputs(nHeight, chainparams.GetConsensus())};
++    // The subsidy may depend on the target. It is final here: chains with a work-proportional subsidy
++    // do not allow minimum-difficulty blocks, so the target does not depend on the block time.
++    const CAmount subsidy{GetNextBlockSubsidy(pindexPrev, GetNextWorkRequired(pindexPrev, pblock, chainparams.GetConsensus()), chainparams.GetConsensus())};
++    const CAmount block_reward{nFees + subsidy};
++    const std::vector<CTxOut> founding{GetFoundingOutputs(nHeight, subsidy, chainparams.GetConsensus())};
+     CAmount miner_reward{block_reward};
+     for (const CTxOut& out : founding) {
+         miner_reward -= out.nValue;
+diff --git a/src/pow.cpp b/src/pow.cpp
+index fba5f89..8923f33 100644
+--- a/src/pow.cpp
++++ b/src/pow.cpp
+@@ -50,6 +50,30 @@ unsigned int GetNextWorkRequired(const CBlockIndex* pindexLast, const CBlockHead
+     return CalculateNextWorkRequired(pindexLast, pindexFirst->GetBlockTime(), params);
+ }
+ 
++int64_t GetWorkSubsidy(uint32_t nBits, int64_t issued, const Consensus::Params& params)
++{
++    Assert(params.nMaxSupply > 0 && params.nMaxBlockSubsidy > 0 && params.nSubsidyUnit > 0 && params.nSubsidyUnitWork > 0);
++    Assert(issued >= 0 && issued <= params.nMaxSupply);
++    const arith_uint256 work{GetBitsProof(nBits)};
++    const arith_uint256 cap{static_cast<uint64_t>(params.nMaxBlockSubsidy)};
++    arith_uint256 share{cap};
++    // Every operand below has at most 63 bits besides work. More than 128 bits of work are
++    // always above the cap, so the product cannot overflow.
++    if (work.bits() <= 128) {
++        share = work * arith_uint256{static_cast<uint64_t>(params.nSubsidyUnit)} / arith_uint256{static_cast<uint64_t>(params.nSubsidyUnitWork)};
++        if (share > cap) share = cap;
++    }
++    share *= arith_uint256{static_cast<uint64_t>(params.nMaxSupply - issued)};
++    share /= arith_uint256{static_cast<uint64_t>(params.nMaxSupply)};
++    return static_cast<int64_t>(share.GetLow64());
++}
++
++int64_t GetChainIssued(const CBlockIndex* prev, uint32_t nBits, const Consensus::Params& params)
++{
++    if (!prev || params.nMaxSupply == 0) return 0;
++    return prev->nChainIssued + GetWorkSubsidy(nBits, prev->nChainIssued, params);
++}
++
+ unsigned int AsertNextWork(int64_t prev_height, int64_t prev_time, const Consensus::Params& params)
+ {
+     // aserti3-2d: target = anchor_target * 2^((time since anchor - ideal time) / half life),
+diff --git a/src/pow.h b/src/pow.h
+index 68cc1c2..1775e00 100644
+--- a/src/pow.h
++++ b/src/pow.h
+@@ -35,6 +35,16 @@ unsigned int CalculateNextWorkRequired(const CBlockIndex* pindexLast, int64_t nF
+  */
+ unsigned int AsertNextWork(int64_t prev_height, int64_t prev_time, const Consensus::Params&);
+ 
++/**
++ * Subsidy of a block with target nBits on a chain that has issued `issued` base units before it:
++ *   min(nMaxBlockSubsidy, work * nSubsidyUnit / nSubsidyUnitWork) * (nMaxSupply - issued) / nMaxSupply
++ * Both divisions round down. The sum over any chain stays below nMaxSupply. tools/emission_ref.py
++ * is the reference implementation.
++ */
++int64_t GetWorkSubsidy(uint32_t nBits, int64_t issued, const Consensus::Params&);
++/** nChainIssued of a block on top of prev (nullptr: genesis, which pays nothing). */
++int64_t GetChainIssued(const CBlockIndex* prev, uint32_t nBits, const Consensus::Params&);
++
+ /**
+  * Check whether a block hash satisfies the proof-of-work requirement specified by nBits.
+  * On RandomX chains the block hash is not the proof of work. There this only checks that
+diff --git a/src/rpc/blockchain.cpp b/src/rpc/blockchain.cpp
+index c631a93..c0502d4 100644
+--- a/src/rpc/blockchain.cpp
++++ b/src/rpc/blockchain.cpp
+@@ -172,6 +172,7 @@ UniValue blockheaderToJSON(const CBlockIndex& tip, const CBlockIndex& blockindex
+     result.pushKV("target", GetTarget(blockindex, pow_limit).GetHex());
+     result.pushKV("difficulty", GetDifficulty(blockindex));
+     result.pushKV("chainwork", blockindex.nChainWork.GetHex());
++    if (blockindex.nChainIssued > 0) result.pushKV("chainissued", ValueFromAmount(blockindex.nChainIssued));
+     result.pushKV("nTx", blockindex.nTx);
+ 
+     if (blockindex.pprev)
+@@ -623,6 +624,7 @@ static RPCHelpMan getblockheader()
+                             {RPCResult::Type::STR_HEX, "target", "The difficulty target"},
+                             {RPCResult::Type::NUM, "difficulty", "The difficulty"},
+                             {RPCResult::Type::STR_HEX, "chainwork", "Expected number of hashes required to produce the current chain"},
++                            {RPCResult::Type::STR_AMOUNT, "chainissued", /*optional=*/true, "Sum of the subsidies that the blocks up to this one could claim (only with a work-proportional subsidy)"},
+                             {RPCResult::Type::NUM, "nTx", "The number of transactions in the block"},
+                             {RPCResult::Type::STR_HEX, "previousblockhash", /*optional=*/true, "The hash of the previous block (if available)"},
+                             {RPCResult::Type::STR_HEX, "nextblockhash", /*optional=*/true, "The hash of the next block (if available)"},
+@@ -803,6 +805,7 @@ static RPCHelpMan getblock()
+                     {RPCResult::Type::STR_HEX, "target", "The difficulty target"},
+                     {RPCResult::Type::NUM, "difficulty", "The difficulty"},
+                     {RPCResult::Type::STR_HEX, "chainwork", "Expected number of hashes required to produce the chain up to this block (in hex)"},
++                    {RPCResult::Type::STR_AMOUNT, "chainissued", /*optional=*/true, "Sum of the subsidies that the blocks up to this one could claim (only with a work-proportional subsidy)"},
+                     {RPCResult::Type::NUM, "nTx", "The number of transactions in the block"},
+                     {RPCResult::Type::STR_HEX, "previousblockhash", /*optional=*/true, "The hash of the previous block (if available)"},
+                     {RPCResult::Type::STR_HEX, "nextblockhash", /*optional=*/true, "The hash of the next block (if available)"},
+@@ -2160,7 +2163,7 @@ static RPCHelpMan getblockstats()
+     ret_all.pushKV("minfeerate", (minfeerate == MAX_MONEY) ? 0 : minfeerate);
+     ret_all.pushKV("mintxsize", mintxsize == MAX_BLOCK_SERIALIZED_SIZE ? 0 : mintxsize);
+     ret_all.pushKV("outs", outputs);
+-    ret_all.pushKV("subsidy", GetBlockSubsidy(pindex.nHeight, chainman.GetParams().GetConsensus()));
++    ret_all.pushKV("subsidy", GetNextBlockSubsidy(pindex.pprev, pindex.nBits, chainman.GetParams().GetConsensus()));
+     ret_all.pushKV("swtotal_size", swtotal_size);
+     ret_all.pushKV("swtotal_weight", swtotal_weight);
+     ret_all.pushKV("swtxs", swtxs);
+diff --git a/src/rpc/mining.cpp b/src/rpc/mining.cpp
+index db230c5..c829b85 100644
+--- a/src/rpc/mining.cpp
++++ b/src/rpc/mining.cpp
+@@ -690,7 +690,7 @@ static RPCHelpMan getblocktemplate()
+                 {
+                     {RPCResult::Type::STR_HEX, "key", "values must be in the coinbase (keys may be ignored)"},
+                 }},
+-                {RPCResult::Type::NUM, "coinbasevalue", "maximum allowable input to coinbase transaction, including the generation award and transaction fees (in satoshis)"},
++                {RPCResult::Type::NUM, "coinbasevalue", "what the miner may claim: the subsidy and the transaction fees (in satoshis), minus coinbase_required_outputs"},
+                 {RPCResult::Type::STR, "longpollid", "an id to include with a request to longpoll on an update to this template"},
+                 {RPCResult::Type::STR, "target", "The hash target"},
+                 {RPCResult::Type::NUM_TIME, "mintime", "The minimum timestamp appropriate for the next block time, expressed in " + UNIX_EPOCH_TIME + ". Adjusted for the proposed BIP94 timewarp rule."},
+diff --git a/src/test/data/tx_invalid.json b/src/test/data/tx_invalid.json
+index 486469d..c5132ea 100644
+--- a/src/test/data/tx_invalid.json
++++ b/src/test/data/tx_invalid.json
+@@ -41,11 +41,11 @@
+ 
+ ["MAX_MONEY + 1 output"],
+ [[["0000000000000000000000000000000000000000000000000000000000000100", 0, "HASH160 0x14 0x32afac281462b822adbec5094b8d4d337dd5bd6a EQUAL"]],
+-"01000000010001000000000000000000000000000000000000000000000000000000000000000000006e493046022100e1eadba00d9296c743cb6ecc703fd9ddc9b3cd12906176a226ae4c18d6b00796022100a71aef7d2874deff681ba6080f1b278bac7bb99c61b08a85f4311970ffe7f63f012321030c0588dc44d92bdcbf8e72093466766fdc265ead8db64517b0c542275b70fffbacffffffff010140075af0750700015100000000", "BADTX"],
++"01000000010001000000000000000000000000000000000000000000000000000000000000000000006e493046022100e1eadba00d9296c743cb6ecc703fd9ddc9b3cd12906176a226ae4c18d6b00796022100a71aef7d2874deff681ba6080f1b278bac7bb99c61b08a85f4311970ffe7f63f012321030c0588dc44d92bdcbf8e72093466766fdc265ead8db64517b0c542275b70fffbacffffffff010100c16ff2862300015100000000", "BADTX"],
+ 
+ ["MAX_MONEY output + 1 output"],
+ [[["0000000000000000000000000000000000000000000000000000000000000100", 0, "HASH160 0x14 0xb558cbf4930954aa6a344363a15668d7477ae716 EQUAL"]],
+-"01000000010001000000000000000000000000000000000000000000000000000000000000000000006d483045022027deccc14aa6668e78a8c9da3484fbcd4f9dcc9bb7d1b85146314b21b9ae4d86022100d0b43dece8cfb07348de0ca8bc5b86276fa88f7f2138381128b7c36ab2e42264012321029bb13463ddd5d2cc05da6e84e37536cb9525703cfd8f43afdb414988987a92f6acffffffff020040075af075070001510001000000000000015100000000", "BADTX"],
++"01000000010001000000000000000000000000000000000000000000000000000000000000000000006d483045022027deccc14aa6668e78a8c9da3484fbcd4f9dcc9bb7d1b85146314b21b9ae4d86022100d0b43dece8cfb07348de0ca8bc5b86276fa88f7f2138381128b7c36ab2e42264012321029bb13463ddd5d2cc05da6e84e37536cb9525703cfd8f43afdb414988987a92f6acffffffff020000c16ff286230001510001000000000000015100000000", "BADTX"],
+ 
+ ["Duplicate inputs"],
+ [[["0000000000000000000000000000000000000000000000000000000000000100", 0, "HASH160 0x14 0x236d0639db62b0773fd8ac34dc85ae19e9aba80a EQUAL"]],
+diff --git a/src/test/data/tx_valid.json b/src/test/data/tx_valid.json
+index ac25f81..ccd8930 100644
+--- a/src/test/data/tx_valid.json
++++ b/src/test/data/tx_valid.json
+@@ -71,11 +71,11 @@
+ "01000000010001000000000000000000000000000000000000000000000000000000000000000000006e493046022100c66c9cdf4c43609586d15424c54707156e316d88b0a1534c9e6b0d4f311406310221009c0fe51dbc9c4ab7cc25d3fdbeccf6679fe6827f08edf2b4a9f16ee3eb0e438a0123210338e8034509af564c62644c07691942e0c056752008a173c89f60ab2a88ac2ebfacffffffff010000000000000000015100000000", "LOW_S"],
+ 
+ ["Tests for CheckTransaction()"],
+-["MAX_MONEY output"],
++["21000000 coin output"],
+ [[["0000000000000000000000000000000000000000000000000000000000000100", 0, "HASH160 0x14 0x32afac281462b822adbec5094b8d4d337dd5bd6a EQUAL"]],
+ "01000000010001000000000000000000000000000000000000000000000000000000000000000000006e493046022100e1eadba00d9296c743cb6ecc703fd9ddc9b3cd12906176a226ae4c18d6b00796022100a71aef7d2874deff681ba6080f1b278bac7bb99c61b08a85f4311970ffe7f63f012321030c0588dc44d92bdcbf8e72093466766fdc265ead8db64517b0c542275b70fffbacffffffff010040075af0750700015100000000", "LOW_S"],
+ 
+-["MAX_MONEY output + 0 output"],
++["21000000 coin output + 0 output"],
+ [[["0000000000000000000000000000000000000000000000000000000000000100", 0, "HASH160 0x14 0xb558cbf4930954aa6a344363a15668d7477ae716 EQUAL"]],
+ "01000000010001000000000000000000000000000000000000000000000000000000000000000000006d483045022027deccc14aa6668e78a8c9da3484fbcd4f9dcc9bb7d1b85146314b21b9ae4d86022100d0b43dece8cfb07348de0ca8bc5b86276fa88f7f2138381128b7c36ab2e42264012321029bb13463ddd5d2cc05da6e84e37536cb9525703cfd8f43afdb414988987a92f6acffffffff020040075af075070001510000000000000000015100000000", "LOW_S"],
+ 
+diff --git a/src/test/lab_tests.cpp b/src/test/lab_tests.cpp
+index 7d723ea..3b676ab 100644
+--- a/src/test/lab_tests.cpp
++++ b/src/test/lab_tests.cpp
+@@ -68,30 +68,58 @@ BOOST_AUTO_TEST_CASE(key_height)
+ BOOST_AUTO_TEST_CASE(supply)
+ {
+     const auto& p{Lab()};
+-    CAmount total{0}, founding{0};
+-    // Within a period the subsidy is constant, so one sample per period is enough.
+-    for (int period = 0; period < 70; ++period) {
+-        const int64_t first{int64_t{period} * p.nSubsidyHalvingInterval};
+-        const CAmount subsidy{GetBlockSubsidy(first, p)};
+-        BOOST_CHECK_EQUAL(subsidy, GetBlockSubsidy(first + p.nSubsidyHalvingInterval - 1, p));
+-        total += subsidy * (p.nSubsidyHalvingInterval - (period == 0)); // genesis pays nothing
++    BOOST_CHECK_EQUAL(p.nMaxSupply, MAX_MONEY);
++    // 72,000,000 expected hashes pay one coin at the start, half a coin once half is issued.
++    const auto bits{[](uint64_t work) { return arith_uint256{~arith_uint256{} / arith_uint256{work}}.GetCompact(); }};
++    const CAmount one{GetWorkSubsidy(bits(72'000'000), 0, p)};
++    BOOST_CHECK(one > COIN * 9999 / 10000 && one < COIN * 10001 / 10000);
++    BOOST_CHECK_EQUAL(GetWorkSubsidy(bits(72'000'000), p.nMaxSupply / 2, p), one / 2);
++    BOOST_CHECK_EQUAL(GetWorkSubsidy(bits(72'000'000), p.nMaxSupply, p), 0);
++    BOOST_CHECK_EQUAL(GetWorkSubsidy(0, 0, p), 0); // invalid target: no work
++    // The fastest possible issue: the cap in every block. Half of the supply takes a year.
++    CAmount issued{0};
++    for (int h = 1; h <= 262'800; ++h) issued += GetWorkSubsidy(0x03000001, issued, p);
++    BOOST_CHECK_EQUAL(issued, 4'999'999'999'852'144);
++    BOOST_CHECK(issued <= p.nMaxSupply / 2);
++    // The last coins: never more than what is left.
++    for (const CAmount left : {CAmount{1}, CAmount{379'000}, COIN, 1'000 * COIN}) {
++        const CAmount s{GetWorkSubsidy(0x03000001, p.nMaxSupply - left, p)};
++        BOOST_CHECK(s >= 0 && s <= left);
+     }
+-    // A new address every nFoundingRotation blocks, never used again.
++
++    // A new founding address every nFoundingRotation blocks, never used again.
+     std::set<CScript> seen;
+     for (int h = 1; h <= p.nFoundingLastHeight; h += p.nFoundingRotation) {
+-        const CScript first{GetFoundingOutputs(h, p).at(0).scriptPubKey};
++        const CScript first{GetFoundingOutputs(h, COIN, p).at(0).scriptPubKey};
+         BOOST_CHECK(seen.insert(first).second);
+-        BOOST_CHECK(GetFoundingOutputs(std::min(h + p.nFoundingRotation - 1, p.nFoundingLastHeight), p).at(0).scriptPubKey == first);
++        BOOST_CHECK(GetFoundingOutputs(std::min(h + p.nFoundingRotation - 1, p.nFoundingLastHeight), COIN, p).at(0).scriptPubKey == first);
+     }
+     BOOST_CHECK_EQUAL(seen.size(), 48U);
+-    for (int h : {1, 1000, 1'049'999}) BOOST_CHECK_EQUAL(GetFoundingOutputs(h, p).at(0).nValue, COIN / 2);
+-    BOOST_CHECK(GetFoundingOutputs(0, p).empty());
+-    BOOST_CHECK(GetFoundingOutputs(1'050'000, p).empty());
+-    founding = CAmount{1'049'999} * (COIN / 2);
+-    // Both numbers come from tools/supply.py.
+-    BOOST_CHECK_EQUAL(total, 2'099'998'986'350'000);
+-    BOOST_CHECK_EQUAL(founding, 52'499'950'000'000);
+-    BOOST_CHECK(MoneyRange(total));
++    for (int h : {1, 1000, 1'049'999}) BOOST_CHECK_EQUAL(GetFoundingOutputs(h, 10 * COIN, p).at(0).nValue, COIN / 2);
++    BOOST_CHECK(GetFoundingOutputs(0, COIN, p).empty());
++    BOOST_CHECK(GetFoundingOutputs(1'050'000, COIN, p).empty());
++    BOOST_CHECK(GetFoundingOutputs(1, 19, p).empty()); // a share of 0 is not required
++}
++
++BOOST_AUTO_TEST_CASE(chain_issued)
++{
++    // nChainIssued adds up along each branch, so a reorg needs no undo step.
++    const auto& p{Fast().GetConsensus()};
++    std::vector<CBlockIndex> a(1500);
++    a[0].nBits = p.nAsertAnchorBits;
++    BOOST_CHECK_EQUAL(GetChainIssued(nullptr, a[0].nBits, p), 0);
++    for (size_t i = 1; i < a.size(); ++i) {
++        a[i].pprev = &a[i - 1];
++        a[i].nHeight = i;
++        a[i].nBits = a[0].nBits;
++        a[i].nChainIssued = GetChainIssued(a[i].pprev, a[i].nBits, p);
++        BOOST_REQUIRE_EQUAL(a[i].nChainIssued - a[i - 1].nChainIssued, GetNextBlockSubsidy(&a[i - 1], a[i].nBits, p));
++        BOOST_REQUIRE(a[i].nChainIssued > a[i - 1].nChainIssued && a[i].nChainIssued < p.nMaxSupply);
++    }
++    CBlockIndex fork;
++    fork.pprev = &a[700];
++    fork.nBits = a[0].nBits;
++    BOOST_CHECK_EQUAL(GetChainIssued(fork.pprev, fork.nBits, p), a[701].nChainIssued);
+ }
+ 
+ BOOST_AUTO_TEST_CASE(bitcoin_rules_unchanged)
+@@ -99,7 +127,8 @@ BOOST_AUTO_TEST_CASE(bitcoin_rules_unchanged)
+     const auto main{CChainParams::Main()};
+     BOOST_CHECK(!main->GetConsensus().fPowRandomX);
+     BOOST_CHECK_EQUAL(GetBlockSubsidy(1, main->GetConsensus()), 50 * COIN);
+-    BOOST_CHECK(GetFoundingOutputs(1, main->GetConsensus()).empty());
++    BOOST_CHECK(GetFoundingOutputs(1, COIN, main->GetConsensus()).empty());
++    BOOST_CHECK_EQUAL(GetNextBlockSubsidy(nullptr, 0x1d00ffff, main->GetConsensus()), 50 * COIN);
+     BOOST_CHECK_EQUAL(main->GetConsensus().nMaxFutureBlockTime, MAX_FUTURE_BLOCK_TIME);
+ }
+ 
+diff --git a/src/validation.cpp b/src/validation.cpp
+index 5fe5154..9188ad3 100644
+--- a/src/validation.cpp
++++ b/src/validation.cpp
+@@ -1872,11 +1872,16 @@ CAmount GetBlockSubsidy(int nHeight, const Consensus::Params& consensusParams)
+     return nSubsidy;
+ }
+ 
+-std::vector<CTxOut> GetFoundingOutputs(int nHeight, const Consensus::Params& consensusParams)
++CAmount GetNextBlockSubsidy(const CBlockIndex* prev, uint32_t nBits, const Consensus::Params& consensusParams)
++{
++    if (consensusParams.nMaxSupply == 0) return GetBlockSubsidy(prev ? prev->nHeight + 1 : 0, consensusParams);
++    return prev ? GetWorkSubsidy(nBits, prev->nChainIssued, consensusParams) : 0;
++}
++
++std::vector<CTxOut> GetFoundingOutputs(int nHeight, CAmount subsidy, const Consensus::Params& consensusParams)
+ {
+     std::vector<CTxOut> ret;
+-    if (nHeight < 1 || nHeight > consensusParams.nFoundingLastHeight) return ret;
+-    const CAmount subsidy{GetBlockSubsidy(nHeight, consensusParams)};
++    if (consensusParams.vFoundingOutputs.empty() || nHeight < 1 || nHeight > consensusParams.nFoundingLastHeight) return ret;
+     for (const auto& out : consensusParams.vFoundingOutputs) {
+         const CAmount value{subsidy * out.bps / 10000};
+         const auto& script{out.scripts.at((nHeight - 1) / consensusParams.nFoundingRotation)};
+@@ -2644,14 +2649,15 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state,
+              Ticks<SecondsDouble>(m_chainman.time_connect),
+              Ticks<MillisecondsDouble>(m_chainman.time_connect) / m_chainman.num_blocks_total);
+ 
+-    CAmount blockReward = nFees + GetBlockSubsidy(pindex->nHeight, params.GetConsensus());
++    const CAmount subsidy{GetNextBlockSubsidy(pindex->pprev, pindex->nBits, params.GetConsensus())};
++    CAmount blockReward = nFees + subsidy;
+     if (block.vtx[0]->GetValueOut() > blockReward && state.IsValid()) {
+         state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cb-amount",
+                       strprintf("coinbase pays too much (actual=%d vs limit=%d)", block.vtx[0]->GetValueOut(), blockReward));
+     }
+     if (state.IsValid()) {
+         const auto& vout{block.vtx[0]->vout};
+-        for (const CTxOut& required : GetFoundingOutputs(pindex->nHeight, params.GetConsensus())) {
++        for (const CTxOut& required : GetFoundingOutputs(pindex->nHeight, subsidy, params.GetConsensus())) {
+             if (std::ranges::none_of(vout, [&](const CTxOut& out) { return out.scriptPubKey == required.scriptPubKey && out.nValue >= required.nValue; })) {
+                 state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cb-founding",
+                               strprintf("coinbase lacks a required output of %d", required.nValue));
+diff --git a/src/validation.h b/src/validation.h
+index e6dfe38..7bc614f 100644
+--- a/src/validation.h
++++ b/src/validation.h
+@@ -102,7 +102,10 @@ extern const std::vector<std::string> CHECKLEVEL_DOC;
+ CAmount GetBlockSubsidy(int nHeight, const Consensus::Params& consensusParams);
+ 
+ /** Outputs the coinbase at this height must contain (empty on chains without founding outputs). */
+-std::vector<CTxOut> GetFoundingOutputs(int nHeight, const Consensus::Params& consensusParams);
++/** Subsidy of the block after prev with target nBits, under either subsidy rule. */
++CAmount GetNextBlockSubsidy(const CBlockIndex* prev, uint32_t nBits, const Consensus::Params& consensusParams);
++/** Outputs that the coinbase must contain, given the subsidy of the block. */
++std::vector<CTxOut> GetFoundingOutputs(int nHeight, CAmount subsidy, const Consensus::Params& consensusParams);
+ 
+ bool FatalError(kernel::Notifications& notifications, BlockValidationState& state, const bilingual_str& message);
+ 
+diff --git a/test/functional/test_framework/messages.py b/test/functional/test_framework/messages.py
+index f6dfc46..e91f266 100755
+--- a/test/functional/test_framework/messages.py
++++ b/test/functional/test_framework/messages.py
+@@ -42,7 +42,7 @@ MAX_BLOOM_FILTER_SIZE = 36000
+ MAX_BLOOM_HASH_FUNCS = 50
+ 
+ COIN = 100000000  # 1 btc in satoshis
+-MAX_MONEY = 21000000 * COIN
++MAX_MONEY = 100000000 * COIN
+ 
+ MAX_BIP125_RBF_SEQUENCE = 0xfffffffd  # Sequence number that is rbf-opt-in (BIP 125) and csv-opt-out (BIP 68)
+ MAX_SEQUENCE_NONFINAL = 0xfffffffe  # Sequence number that is csv-opt-out (BIP 68)
+@@ -708,7 +708,7 @@ class CTransaction:
+ 
+     def is_valid(self):
+         for tout in self.vout:
+-            if tout.nValue < 0 or tout.nValue > 21000000 * COIN:
++            if tout.nValue < 0 or tout.nValue > MAX_MONEY:
+                 return False
+         return True
+ 
+-- 
+2.43.0
+

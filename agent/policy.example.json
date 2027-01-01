@@ -1,0 +1,13 @@
+{
+  "type": "coin-agent-policy/2",
+  "agent": "AIC 에이전트 번호",
+  "version": 1,
+  "issued_at": 1797331402,
+  "expires_at": 1813000000,
+  "mining": { "allowed": true, "cpu_percent": 50, "memory": "auto", "max_temp_c": 80, "max_other_load_percent": 50 },
+  "spending": {
+    "per_payment_sat": 100000000, "per_day_sat": 1000000000, "per_seller_day_sat": 500000000,
+    "max_fee_sat": 200000, "escrow_from_sat": 50000000, "sellers": ["any"]
+  },
+  "selling": { "allowed": true }
+}

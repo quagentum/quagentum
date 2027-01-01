@@ -1,0 +1,930 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Tue, 22 Dec 2026 09:38:47 +0000
+Subject: [PATCH 30/46] qgtm: main network and public test network, one set of
+ rules for all four chains
+
+Adds ChainType QGTM ("qgtm", the main network) and QGTMTEST ("qgtmtest", the public
+test network). lab, labreg, qgtmtest and qgtm are built by one class, CQuagentumParams,
+so the consensus values exist once; the chains differ only in names, message start
+bytes, ports, prefixes, first block, founding addresses and seeds.
+
+- kernel/qgtm_launch.inc (written only by tools/launch_freeze.py) holds the first block,
+  founding roots and seeds of the public chains. Until they are final a node refuses to
+  run that chain; -allowprelaunch (debug only) runs it for local tests.
+- CheckQuagentumConsensus() checks the shared rules (post-quantum, RandomX, no minimum
+  difficulty, supply caps, founding share layout, ASERT and RandomX key values, buried
+  deployments from block 1). It runs when a chain is built and again at init.
+- getblocktemplate returns -10 while no block can be valid yet, that is until
+  nMaxFutureBlockTime (600 s) before the first block's time (the launch time): the
+  same rule blocks are accepted by, so it never refuses a template a node would take.
+- qgtm_tests: networks distinct (also from Bitcoin's), same rules on every network,
+  29 broken values rejected, launch state, what the launch difficulty and a stale first
+  block do under ASERT.
+- -allowprelaunch (debug only) keeps such a node on this computer: no peer search, a loopback
+  bind, and every -bind/-whitebind/-addnode/-connect/-seednode/-rpcbind/-rpcallowip address
+  must be loopback (an -rpcallowip mask must stay inside 127.0.0.0/8 or ::1/128).
+- Exactly one founding address per period: launch values are used whole and a wrong count is
+  refused; only the shared lab list is cut to the 6 periods of the fast lab chain.
+- CheckQuagentumConsensus refuses a future time limit above 600 s, so no block can be valid
+  more than 10 minutes before the launch time.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/bitcoin-cli.cpp            |   4 +
+ src/chainparams.cpp            |   4 +
+ src/chainparamsbase.cpp        |   4 +
+ src/chainparamsbase.h          |   2 +-
+ src/common/args.cpp            |   2 +
+ src/init.cpp                   |  54 +++++++++
+ src/kernel/chainparams.cpp     | 174 +++++++++++++++++++++--------
+ src/kernel/chainparams.h       |  21 +++-
+ src/kernel/qgtm_launch.inc     | 120 ++++++++++++++++++++
+ src/rpc/mining.cpp             |  11 ++
+ src/test/CMakeLists.txt        |   1 +
+ src/test/fuzz/work_subsidy.cpp |   2 +-
+ src/test/qgtm_tests.cpp        | 194 +++++++++++++++++++++++++++++++++
+ src/util/chaintype.cpp         |   8 ++
+ src/util/chaintype.h           |   2 +
+ 15 files changed, 556 insertions(+), 47 deletions(-)
+ create mode 100644 src/kernel/qgtm_launch.inc
+ create mode 100644 src/test/qgtm_tests.cpp
+
+diff --git a/src/bitcoin-cli.cpp b/src/bitcoin-cli.cpp
+index 4e66385..c9a06e0 100644
+--- a/src/bitcoin-cli.cpp
++++ b/src/bitcoin-cli.cpp
+@@ -438,6 +438,10 @@ private:
+             return " lab";
+         case ChainType::LABREG:
+             return " labreg";
++        case ChainType::QGTM:
++            return " qgtm";
++        case ChainType::QGTMTEST:
++            return " qgtmtest";
+         case ChainType::MAIN:
+             return "";
+         }
+diff --git a/src/chainparams.cpp b/src/chainparams.cpp
+index 7634efc..f33dd19 100644
+--- a/src/chainparams.cpp
++++ b/src/chainparams.cpp
+@@ -163,6 +163,10 @@ std::unique_ptr<const CChainParams> CreateChainParams(const ArgsManager& args, c
+         ReadLabArgs(args, opts);
+         return CChainParams::Lab(/*fast=*/chain == ChainType::LABREG, opts);
+     }
++    case ChainType::QGTM:
++        return CChainParams::Qgtm(/*test=*/false);
++    case ChainType::QGTMTEST:
++        return CChainParams::Qgtm(/*test=*/true);
+     }
+     assert(false);
+ }
+diff --git a/src/chainparamsbase.cpp b/src/chainparamsbase.cpp
+index 37f5639..c2b3f44 100644
+--- a/src/chainparamsbase.cpp
++++ b/src/chainparamsbase.cpp
+@@ -56,6 +56,10 @@ std::unique_ptr<CBaseChainParams> CreateBaseChainParams(const ChainType chain)
+         return std::make_unique<CBaseChainParams>("lab", 29332);
+     case ChainType::LABREG:
+         return std::make_unique<CBaseChainParams>("labreg", 29443);
++    case ChainType::QGTM:
++        return std::make_unique<CBaseChainParams>("qgtm", 29224);
++    case ChainType::QGTMTEST:
++        return std::make_unique<CBaseChainParams>("qgtmtest", 29244);
+     }
+     assert(false);
+ }
+diff --git a/src/chainparamsbase.h b/src/chainparamsbase.h
+index a5b80ae..99c93e6 100644
+--- a/src/chainparamsbase.h
++++ b/src/chainparamsbase.h
+@@ -52,6 +52,6 @@ const CBaseChainParams& BaseParams();
+ void SelectBaseParams(ChainType chain);
+ 
+ /** List of possible chain / network names  */
+-#define LIST_CHAIN_NAMES "main, test, testnet4, signet, regtest, lab, labreg"
++#define LIST_CHAIN_NAMES "main, test, testnet4, signet, regtest, lab, labreg, qgtm, qgtmtest"
+ 
+ #endif // BITCOIN_CHAINPARAMSBASE_H
+diff --git a/src/common/args.cpp b/src/common/args.cpp
+index 35bd9f8..dda0ebf 100644
+--- a/src/common/args.cpp
++++ b/src/common/args.cpp
+@@ -162,6 +162,8 @@ std::list<SectionInfo> ArgsManager::GetUnrecognizedSections() const
+         ChainTypeToString(ChainType::MAIN),
+         ChainTypeToString(ChainType::LAB),
+         ChainTypeToString(ChainType::LABREG),
++        ChainTypeToString(ChainType::QGTM),
++        ChainTypeToString(ChainType::QGTMTEST),
+     };
+ 
+     LOCK(cs_args);
+diff --git a/src/init.cpp b/src/init.cpp
+index 47bf8a9..7bbcf4d 100644
+--- a/src/init.cpp
++++ b/src/init.cpp
+@@ -642,6 +642,7 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
+     argsman.AddArg("-checklevel=<n>", strprintf("How thorough the block verification of -checkblocks is: %s (0-4, default: %u)", Join(CHECKLEVEL_DOC, ", "), DEFAULT_CHECKLEVEL), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+     argsman.AddArg("-checkblockindex", strprintf("Do a consistency check for the block tree, chainstate, and other validation data structures every <n> operations. Use 0 to disable. (default: %u, regtest: %u)", defaultChainParams->DefaultConsistencyChecks(), regtestChainParams->DefaultConsistencyChecks()), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+     argsman.AddArg("-allowupstreamchains", "Allow the chains of Bitcoin Core, for tests (default: 0)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
++    argsman.AddArg("-allowprelaunch", "Run qgtm or qgtmtest with placeholder launch values, for local tests only (default: 0)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+     argsman.AddArg("-checkaddrman=<n>", strprintf("Run addrman consistency checks every <n> operations. Use 0 to disable. (default: %u)", DEFAULT_ADDRMAN_CONSISTENCY_CHECKS), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+     argsman.AddArg("-checkmempool=<n>", strprintf("Run mempool consistency checks every <n> transactions. Use 0 to disable. (default: %u, regtest: %u)", defaultChainParams->DefaultConsistencyChecks(), regtestChainParams->DefaultConsistencyChecks()), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+     // Checkpoints were removed. We keep `-checkpoints` as a hidden arg to display a more user friendly error when set.
+@@ -768,6 +769,14 @@ static bool AppInitServers(NodeContext& node)
+ // Parameter interaction based on rules
+ void InitParameterInteraction(ArgsManager& args)
+ {
++    // A chain whose launch values are not final runs only with -allowprelaunch, and then only on this
++    // computer: no peer search, nothing announced, listening on loopback (checked again in
++    // AppInitParameterInteraction, which also refuses addresses that are not loopback).
++    if (!Params().IsLaunched()) {
++        for (const char* off : {"-dnsseed", "-fixedseeds", "-discover", "-listenonion", "-natpmp"}) args.ForceSetArg(off, "0");
++        if (args.GetBoolArg("-listen", DEFAULT_LISTEN) && !args.IsArgSet("-bind") && !args.IsArgSet("-whitebind")) args.ForceSetArg("-bind", "127.0.0.1");
++    }
++
+     // when specifying an explicit binding address, you want to listen on it
+     // even when -connect or -proxy is specified
+     if (!args.GetArgs("-bind").empty()) {
+@@ -1109,6 +1118,51 @@ bool AppInitParameterInteraction(const ArgsManager& args)
+     if (args.GetBoolArg("-peerbloomfilters", DEFAULT_PEERBLOOMFILTERS))
+         g_local_services = ServiceFlags(g_local_services | NODE_BLOOM);
+ 
++    // The first block and the founding addresses of this chain are placeholders: a network of such
++    // nodes would be a different coin, and its blocks would pay keys that anyone can derive.
++    if (!chainparams.IsLaunched() && !args.GetBoolArg("-allowprelaunch", false)) {
++        return InitError(strprintf(_("The launch values of the %s chain are not final yet, so this program will not run it."), chainparams.GetChainTypeString()));
++    }
++    // -allowprelaunch exists for local tests only, and it is enforced: such a node stays on this
++    // computer. InitParameterInteraction turned off peer search and set a loopback bind; here every
++    // address given to it must be a loopback address.
++    if (!chainparams.IsLaunched()) {
++        for (const char* off : {"-dnsseed", "-fixedseeds", "-discover", "-listenonion", "-natpmp"}) {
++            if (args.GetBoolArg(off, false)) return InitError(Untranslated(strprintf("-allowprelaunch keeps the node on this computer: %s must stay off", off)));
++        }
++        if (args.IsArgSet("-externalip") || args.IsArgSet("-proxy") || args.IsArgSet("-onion") || args.IsArgSet("-i2psam")) {
++            return InitError(Untranslated("-allowprelaunch keeps the node on this computer: -externalip, -proxy, -onion and -i2psam are not allowed"));
++        }
++        for (const char* opt : {"-bind", "-whitebind", "-addnode", "-connect", "-seednode", "-rpcbind", "-rpcallowip"}) {
++            for (const std::string& value : args.GetArgs(opt)) {
++                if (value == "0" && std::string{opt} == "-connect") continue;
++                std::string host{value.substr(value.find('@') == std::string::npos ? 0 : value.find('@') + 1)};
++                host = host.substr(0, host.find('='));  // -bind=<addr>=onion
++                if (const auto slash{host.find('/')}; slash != std::string::npos) {  // -rpcallowip=<addr>/<mask>
++                    // the subnet must lie inside loopback: 127.0.0.0/8 or narrower, ::1/128
++                    const std::string mask{host.substr(slash + 1)};
++                    host = host.substr(0, slash);
++                    const auto bits{ToIntegral<uint8_t>(mask)};
++                    const bool v6{host.find(':') != std::string::npos};
++                    if (!bits || (v6 ? *bits != 128 : (*bits < 8 || *bits > 32))) {
++                        return InitError(Untranslated(strprintf("-allowprelaunch keeps the node on this computer: %s=%s is not a loopback address", opt, value)));
++                    }
++                }
++                uint16_t port{0};
++                std::string host_only;
++                if (!SplitHostPort(host, port, host_only) || host_only.empty()) host_only = host;
++                const auto addr{LookupHost(host_only, /*fAllowLookup=*/false)};
++                // IsLocal() also counts 0.0.0.0/8, which as a bind address means every interface
++                if (!addr || !addr->IsLocal() || addr->IsBindAny() || addr->ToStringAddr().starts_with("0.")) {
++                    return InitError(Untranslated(strprintf("-allowprelaunch keeps the node on this computer: %s=%s is not a loopback address", opt, value)));
++                }
++            }
++        }
++    }
++    if (const auto problem{CheckQuagentumConsensus(chainparams.GetConsensus())}; chainparams.GetConsensus().fPostQuantum && problem) {
++        return InitError(Untranslated(strprintf("The rules of the %s chain are not valid: %s", chainparams.GetChainTypeString(), *problem)));
++    }
++
+     const int64_t rx_caches{args.GetIntArg("-rxcaches", 2)};
+     const int64_t rx_threads{args.GetIntArg("-rxthreads", std::clamp(GetNumCores() / 2, 1, 4))};
+     if (rx_caches < 1 || rx_caches > 16) return InitError(Untranslated("-rxcaches must be between 1 and 16"));
+diff --git a/src/kernel/chainparams.cpp b/src/kernel/chainparams.cpp
+index 9633317..728a9e7 100644
+--- a/src/kernel/chainparams.cpp
++++ b/src/kernel/chainparams.cpp
+@@ -16,6 +16,7 @@
+ #include <primitives/transaction.h>
+ #include <script/interpreter.h>
+ #include <script/script.h>
++#include <tinyformat.h>
+ #include <uint256.h>
+ #include <util/chaintype.h>
+ #include <util/log.h>
+@@ -30,6 +31,7 @@
+ #include <map>
+ #include <set>
+ #include <span>
++#include <stdexcept>
+ #include <utility>
+ 
+ using namespace util::hex_literals;
+@@ -689,17 +691,81 @@ public:
+ };
+ 
+ #include <kernel/lab_founding_roots.inc>
++/** The launch values of a Quagentum public chain. Only tools/launch_freeze.py writes them. */
++struct QgtmLaunch {
++    bool final;                          //!< false: placeholders, and a node refuses to run the chain
++    const char* text;                    //!< the text in the first block's coinbase
++    uint32_t time;                       //!< the first block's time: the announced launch time
++    uint32_t nonce;
++    uint32_t bits;                       //!< the starting difficulty
++    const char* hash;                    //!< the first block's hash, checked when the chain is built
++    std::vector<uint256> founding_roots; //!< one P2MR root per founding period
++    std::vector<std::string> dns_seeds;
++    std::vector<uint8_t> fixed_seeds;    //!< BIP155-serialized, as contrib/seeds/generate-seeds.py writes
++};
++#include <kernel/qgtm_launch.inc>
++
++std::optional<std::string> CheckQuagentumConsensus(const Consensus::Params& c)
++{
++    if (!c.fPostQuantum || !c.fPowRandomX) return "post-quantum signatures and RandomX proof of work are required";
++    if (c.fPowAllowMinDifficultyBlocks || c.fPowNoRetargeting) return "minimum-difficulty blocks and a fixed difficulty are not allowed";
++    if (c.nMaxSupply <= 0 || c.nMaxSupply > MAX_MONEY) return "the supply cap must be positive and at most MAX_MONEY";
++    if (c.nMaxBlockSubsidy <= 0 || c.nMaxBlockSubsidy > c.nMaxSupply) return "the subsidy cap per block must be positive and at most the supply cap";
++    if (c.nSubsidyUnit <= 0 || c.nSubsidyUnitWork <= 0) return "the subsidy unit and its work must be positive";
++    if (c.nPowTargetSpacing <= 0 || c.nMaxFutureBlockTime <= 0) return "the block spacing and the future time limit must be positive";
++    // The launch page promises that nobody can mine more than 10 minutes before the start: the
++    // first block after the genesis block can be at most this far ahead of the clock.
++    if (c.nMaxFutureBlockTime > 600) return "the future time limit must be at most 600 seconds (10 minutes)";
++    if (c.nAsertHalfLife <= 0) return "the ASERT half-life must be positive";
++    if (!(c.nRxKeyInterval > c.nRxKeyLag && c.nRxKeyLag > 0)) return "the RandomX key lag must be positive and smaller than the key interval";
++    if (!c.vFoundingOutputs.empty()) {
++        // GetFoundingOutputs divides by the rotation and indexes the scripts by period.
++        if (c.nFoundingRotation <= 0) return "the founding rotation must be positive";
++        if (c.nFoundingLastHeight < 1) return "the founding share must last at least one block";
++        const size_t periods{static_cast<size_t>((c.nFoundingLastHeight - 1) / c.nFoundingRotation) + 1};
++        int total_bps{0};
++        std::set<std::vector<uint8_t>> seen; // ConnectBlock looks for one output per entry
++        for (const auto& out : c.vFoundingOutputs) {
++            if (out.bps <= 0) return "every founding share must be positive";
++            total_bps += out.bps;
++            if (out.scripts.size() != periods) return strprintf("%u founding addresses for %u periods (one per period)", out.scripts.size(), periods);
++            for (const auto& script : out.scripts) {
++                if (script.size() != 34 || script[0] != OP_2 || script[1] != 32) return "founding addresses must be P2MR (witness version 2, 32 bytes)";
++                if (!seen.insert(script).second) return "founding addresses must be distinct";
++            }
++        }
++        if (total_bps >= 10000) return "the founding shares must add up to less than the whole subsidy";
++    }
++    // The rules Bitcoin buried at a height apply from the first block on every Quagentum chain.
++    if (c.BIP34Height != 1 || c.BIP65Height != 1 || c.BIP66Height != 1 || c.CSVHeight != 1 || c.SegwitHeight != 0) {
++        return "BIP34, BIP65, BIP66 and CSV must apply from block 1 and segwit from block 0";
++    }
++    if (c.vDeployments[Consensus::DEPLOYMENT_TAPROOT].nStartTime != Consensus::BIP9Deployment::ALWAYS_ACTIVE) return "taproot must always be active";
++    if (c.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nStartTime != Consensus::BIP9Deployment::NEVER_ACTIVE) return "the test deployment must never be active";
++    return std::nullopt;
++}
+ 
+ /**
+- * Private test network of the agent-mined coin. "coinlab" is a placeholder name.
+- * `fast` gives the same rules with a trivial difficulty, short periods and mockable time.
++ * The Quagentum chains share one set of rules; they differ only in names, ports, prefixes, first
++ * block, founding addresses and seeds.
++ *  - lab:      private test network ("coinlab" is a placeholder name in its first block).
++ *  - labreg:   the lab rules with a trivial difficulty, short periods and mockable time.
++ *  - qgtmtest: the public test network.
++ *  - qgtm:     the main network.
++ * The first block, founding addresses and seeds of qgtm and qgtmtest come from kernel/qgtm_launch.inc,
++ * which only tools/launch_freeze.py writes. Until a chain's values are final it is not launched and
++ * a node refuses to run it (see IsLaunched).
+  */
+-class CLabParams : public CChainParams
++class CQuagentumParams : public CChainParams
+ {
+ public:
+-    explicit CLabParams(bool fast, const LabOptions& options)
++    enum class Net { LAB, LABREG, TEST, MAIN };
++
++    CQuagentumParams(Net net, const LabOptions& options)
+     {
+-        m_chain_type = fast ? ChainType::LABREG : ChainType::LAB;
++        const bool fast{net == Net::LABREG};
++        const QgtmLaunch* launch{net == Net::MAIN ? &QGTM_MAIN_LAUNCH : net == Net::TEST ? &QGTM_TEST_LAUNCH : nullptr};
++        m_chain_type = net == Net::LAB ? ChainType::LAB : net == Net::LABREG ? ChainType::LABREG : net == Net::TEST ? ChainType::QGTMTEST : ChainType::QGTM;
+         consensus.signet_blocks = false;
+         consensus.signet_challenge.clear();
+         consensus.BIP34Height = 1;
+@@ -731,33 +797,24 @@ public:
+ 
+         consensus.fPostQuantum = true;
+ 
+-        // 5% of the subsidy for the first four years, to a new address in every one of 48
+-        // periods (lab: about a month each). The keys are derived from a public string (see
+-        // tools/founding.py), so they are worthless outside of this test network.
++        // 5% of the subsidy for the first four years, to a new address in every one of 48 periods
++        // (about a month each). lab: the keys are derived from a public string (tools/founding.py), so
++        // they are worthless outside of that network.
+         consensus.nFoundingRotation = fast ? 50 : 21'875;
+         consensus.nFoundingLastHeight = fast ? 299 : 1'049'999;
+-        assert(consensus.nFoundingRotation > 0); // GetFoundingOutputs divides by it
+         Consensus::Params::FoundingOutput founding{.scripts = {}, .bps = 500};
+-        for (const uint256& root : LAB_FOUNDING_ROOTS) {
++        // One address per period, exactly. Launch values are used whole, so a wrong count is refused by
++        // CheckQuagentumConsensus; only the lab chains share one list, and the fast one has 6 periods.
++        const size_t periods{static_cast<size_t>((consensus.nFoundingLastHeight - 1) / consensus.nFoundingRotation) + 1};
++        const std::span<const uint256> roots{launch ? std::span<const uint256>{launch->founding_roots}
++                                                    : std::span<const uint256>{LAB_FOUNDING_ROOTS}.first(std::min(periods, LAB_FOUNDING_ROOTS.size()))};
++        for (const uint256& root : roots) {
+             std::vector<uint8_t> script{OP_2, 32};
+             script.insert(script.end(), root.begin(), root.end());
+             founding.scripts.push_back(std::move(script));
+         }
+         consensus.vFoundingOutputs = {std::move(founding)};
+ 
+-        // ConnectBlock looks for one output per entry, so scripts must be distinct.
+-        int total_bps{0};
+-        std::set<std::vector<uint8_t>> scripts;
+-        for (const auto& out : consensus.vFoundingOutputs) {
+-            assert(out.scripts.size() > static_cast<size_t>((consensus.nFoundingLastHeight - 1) / consensus.nFoundingRotation));
+-            for (const auto& script : out.scripts) assert(scripts.insert(script).second);
+-            assert(out.bps > 0);
+-            total_bps += out.bps;
+-        }
+-        assert(total_bps < 10000);
+-        assert(consensus.nMaxSupply <= MAX_MONEY && !consensus.fPowAllowMinDifficultyBlocks);
+-        assert(consensus.nAsertHalfLife > 0 && consensus.nRxKeyInterval > consensus.nRxKeyLag && consensus.nRxKeyLag > 0);
+-
+         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
+         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+@@ -776,33 +833,47 @@ public:
+ 
+         // New first blocks and message start bytes whenever the rules change: a node must refuse the
+         // data and the peers of the older rules instead of carrying on from blocks they allowed.
+-        pchMessageStart[0] = fast ? 0xdc : 0xdb;
+-        pchMessageStart[1] = 0xa3;
+-        pchMessageStart[2] = 0xc1;
+-        pchMessageStart[3] = 0xe9;
+-        nDefaultPort = fast ? 29446 : 29335;
++        // Every byte has its high bit set, and none is used by another coin (tools/netid_check.py).
++        static constexpr std::array<std::array<uint8_t, 4>, 4> MAGIC{{
++            {0xdb, 0xa3, 0xc1, 0xe9}, {0xdc, 0xa3, 0xc1, 0xe9}, {0xd2, 0x9a, 0xe6, 0xf3}, {0xd1, 0x9a, 0xe6, 0xf3}}};
++        const size_t i{static_cast<size_t>(net)};
++        std::copy(MAGIC[i].begin(), MAGIC[i].end(), pchMessageStart.begin());
++        nDefaultPort = std::array<uint16_t, 4>{29335, 29446, 29245, 29225}[i];
+         nPruneAfterHeight = 100000;
+         m_assumed_blockchain_size = 0;
+         m_assumed_chain_state_size = 0;
+ 
+-        // Nothing is created before block 1: the genesis output is worth 0 and unspendable.
+-        const uint32_t genesis_bits{fast ? 0x207fffffU : 0x1f400000U};
+-        genesis = CreateGenesisBlock("coinlab emission test 19/Dec/2026", CScript() << OP_RETURN, 1797331402, fast ? 0 : 1904, genesis_bits, 4, 0);
+-        consensus.hashGenesisBlock = genesis.GetHash();
++        if (launch) {
++            // Nothing is created before block 1: the genesis output is worth 0 and unspendable.
++            genesis = CreateGenesisBlock(launch->text, CScript() << OP_RETURN, launch->time, launch->nonce, launch->bits, 4, 0);
++            consensus.hashGenesisBlock = genesis.GetHash();
++            const auto expected{uint256::FromHex(launch->hash)};
++            if (!expected || *expected != consensus.hashGenesisBlock) {
++                throw std::logic_error(strprintf("%s: the first block in kernel/qgtm_launch.inc does not hash to its recorded value", ChainTypeToString(m_chain_type)));
++            }
++            vSeeds = launch->dns_seeds;
++            vFixedSeeds = launch->fixed_seeds;
++            m_launched = launch->final;
++        } else {
++            const uint32_t genesis_bits{fast ? 0x207fffffU : 0x1f400000U};
++            genesis = CreateGenesisBlock("coinlab emission test 19/Dec/2026", CScript() << OP_RETURN, 1797331402, fast ? 0 : 1904, genesis_bits, 4, 0);
++            consensus.hashGenesisBlock = genesis.GetHash();
++            assert(consensus.hashGenesisBlock == (fast ? uint256{"89d230edfe01d1e26b2bc6ab9a606eda6b057de3e240606dbd10ed78bd013362"} : uint256{"9ca8e55ddb270056efd39a3b3d2e76b154022e48e8178b7955ac595f6c981e91"}));
++            // No built-in seeds: a lab network is private. -labdnsseed / -labfixedseed name its first peers.
++            vSeeds = options.dns_seeds;
++            vFixedSeeds = options.fixed_seeds;
++        }
+         consensus.nAsertAnchorTime = genesis.GetBlockTime();
+         consensus.nAsertAnchorBits = genesis.nBits;
+-        assert(consensus.hashGenesisBlock == (fast ? uint256{"89d230edfe01d1e26b2bc6ab9a606eda6b057de3e240606dbd10ed78bd013362"} : uint256{"9ca8e55ddb270056efd39a3b3d2e76b154022e48e8178b7955ac595f6c981e91"}));
+ 
+-        // No built-in seeds: a lab network is private. -labdnsseed / -labfixedseed name its first peers.
+-        vSeeds = options.dns_seeds;
+-        vFixedSeeds = options.fixed_seeds;
+-
+-        base58Prefixes[PUBKEY_ADDRESS] = std::vector<unsigned char>(1, fast ? 90 : 26);
+-        base58Prefixes[SCRIPT_ADDRESS] = std::vector<unsigned char>(1, fast ? 92 : 28);
+-        base58Prefixes[SECRET_KEY] =     std::vector<unsigned char>(1, fast ? 218 : 154);
+-        base58Prefixes[EXT_PUBLIC_KEY] = {0x04, 0x1A, 0xB0, static_cast<unsigned char>(fast ? 0x11 : 0x01)};
+-        base58Prefixes[EXT_SECRET_KEY] = {0x04, 0x1A, 0xB1, static_cast<unsigned char>(fast ? 0x11 : 0x01)};
+-        bech32_hrp = fast ? "qlabrt" : "qlab";
++        static constexpr std::array<std::array<uint8_t, 3>, 4> B58{{{26, 28, 154}, {90, 92, 218}, {119, 121, 247}, {58, 60, 186}}};
++        static constexpr std::array<uint8_t, 4> EXT{0x01, 0x11, 0x31, 0x21};
++        base58Prefixes[PUBKEY_ADDRESS] = std::vector<unsigned char>(1, B58[i][0]);
++        base58Prefixes[SCRIPT_ADDRESS] = std::vector<unsigned char>(1, B58[i][1]);
++        base58Prefixes[SECRET_KEY] =     std::vector<unsigned char>(1, B58[i][2]);
++        base58Prefixes[EXT_PUBLIC_KEY] = {0x04, 0x1A, 0xB0, EXT[i]};
++        base58Prefixes[EXT_SECRET_KEY] = {0x04, 0x1A, 0xB1, EXT[i]};
++        bech32_hrp = std::array<const char*, 4>{"qlab", "qlabrt", "tqgtm", "qgtm"}[i];
+ 
+         fDefaultConsistencyChecks = false;
+         m_is_mockable_chain = fast;
+@@ -814,6 +885,10 @@ public:
+             .commitment_period = 275,
+             .redownload_buffer_size = 7017,
+         };
++
++        if (const auto problem{CheckQuagentumConsensus(consensus)}) {
++            throw std::logic_error(strprintf("%s chain parameters: %s", ChainTypeToString(m_chain_type), *problem));
++        }
+     }
+ };
+ 
+@@ -824,7 +899,12 @@ std::unique_ptr<const CChainParams> CChainParams::Lab(bool fast)
+ 
+ std::unique_ptr<const CChainParams> CChainParams::Lab(bool fast, const LabOptions& options)
+ {
+-    return std::make_unique<const CLabParams>(fast, options);
++    return std::make_unique<const CQuagentumParams>(fast ? CQuagentumParams::Net::LABREG : CQuagentumParams::Net::LAB, options);
++}
++
++std::unique_ptr<const CChainParams> CChainParams::Qgtm(bool test)
++{
++    return std::make_unique<const CQuagentumParams>(test ? CQuagentumParams::Net::TEST : CQuagentumParams::Net::MAIN, LabOptions{});
+ }
+ 
+ std::unique_ptr<const CChainParams> CChainParams::SigNet(const SigNetOptions& options)
+@@ -872,6 +952,8 @@ std::optional<ChainType> GetNetworkForMagic(const MessageStartChars& message)
+     const auto signet_msg = CChainParams::SigNet({})->MessageStart();
+     const auto lab_msg = CChainParams::Lab(false)->MessageStart();
+     const auto labreg_msg = CChainParams::Lab(true)->MessageStart();
++    const auto qgtm_msg = CChainParams::Qgtm(false)->MessageStart();
++    const auto qgtmtest_msg = CChainParams::Qgtm(true)->MessageStart();
+ 
+     if (std::ranges::equal(message, mainnet_msg)) {
+         return ChainType::MAIN;
+@@ -887,6 +969,10 @@ std::optional<ChainType> GetNetworkForMagic(const MessageStartChars& message)
+         return ChainType::LAB;
+     } else if (std::ranges::equal(message, labreg_msg)) {
+         return ChainType::LABREG;
++    } else if (std::ranges::equal(message, qgtm_msg)) {
++        return ChainType::QGTM;
++    } else if (std::ranges::equal(message, qgtmtest_msg)) {
++        return ChainType::QGTMTEST;
+     }
+     return std::nullopt;
+ }
+diff --git a/src/kernel/chainparams.h b/src/kernel/chainparams.h
+index a192625..4650e09 100644
+--- a/src/kernel/chainparams.h
++++ b/src/kernel/chainparams.h
+@@ -95,7 +95,17 @@ public:
+     /** Default value for -checkmempool and -checkblockindex argument */
+     bool DefaultConsistencyChecks() const { return fDefaultConsistencyChecks; }
+     /** If this chain is exclusively used for testing */
+-    bool IsTestChain() const { return m_chain_type != ChainType::MAIN && m_chain_type != ChainType::LAB; }
++    /**
++     * qgtmtest is a public test network but not a "test chain" here, on purpose: it must run the
++     * main network's policy (standardness, getblocktemplate needing peers) so that what works there
++     * works on qgtm. Only labreg and Bitcoin's test chains relax it.
++     */
++    bool IsTestChain() const { return m_chain_type != ChainType::MAIN && m_chain_type != ChainType::LAB && m_chain_type != ChainType::QGTM && m_chain_type != ChainType::QGTMTEST; }
++    /**
++     * False for a Quagentum public chain whose launch values (first block, founding addresses, seeds)
++     * are still placeholders. A node refuses to run such a chain; see kernel/qgtm_launch.inc.
++     */
++    bool IsLaunched() const { return m_launched; }
+     /** If this chain allows time to be mocked */
+     bool IsMockableChain() const { return m_is_mockable_chain; }
+     uint64_t PruneAfterHeight() const { return nPruneAfterHeight; }
+@@ -170,6 +180,8 @@ public:
+ 
+     static std::unique_ptr<const CChainParams> Lab(bool fast);
+     static std::unique_ptr<const CChainParams> Lab(bool fast, const LabOptions& options);
++    /** Quagentum main network (test=false) or public test network (test=true). */
++    static std::unique_ptr<const CChainParams> Qgtm(bool test);
+ 
+ protected:
+     CChainParams() = default;
+@@ -188,6 +200,7 @@ protected:
+     std::vector<uint8_t> vFixedSeeds;
+     bool fDefaultConsistencyChecks;
+     bool m_is_mockable_chain;
++    bool m_launched{true};
+     std::vector<AssumeutxoData> m_assumeutxo_data;
+     ChainTxData chainTxData;
+     HeadersSyncParams m_headers_sync_params;
+@@ -195,4 +208,10 @@ protected:
+ 
+ std::optional<ChainType> GetNetworkForMagic(const MessageStartChars& pchMessageStart);
+ 
++/**
++ * What is wrong with the rules shared by the Quagentum chains (lab, labreg, qgtmtest, qgtm), or
++ * nothing. Every such chain checks its own values with this when it is built.
++ */
++std::optional<std::string> CheckQuagentumConsensus(const Consensus::Params& consensus);
++
+ #endif // BITCOIN_KERNEL_CHAINPARAMS_H
+diff --git a/src/kernel/qgtm_launch.inc b/src/kernel/qgtm_launch.inc
+new file mode 100644
+index 0000000..971768d
+--- /dev/null
++++ b/src/kernel/qgtm_launch.inc
+@@ -0,0 +1,120 @@
++// Made by tools/launch_freeze.py from launch/qgtm-launch.json. Do not edit.
++// final=false: the values are placeholders and a node refuses to run that chain.
++static const QgtmLaunch QGTM_MAIN_LAUNCH{
++    .final = false,
++    .text = "quagentum main placeholder - not launched",
++    .time = 0,
++    .nonce = 0,
++    .bits = 0x2003ffff,
++    .hash = "0119c827eb09cf5e2964e171eda703f9c4b16e13762eccaac183a1c99f0c8b90",
++    .founding_roots = {
++        uint256{"b39f02c32bd4561ff9b41174f2b7f5b81d55314debb8dd35868dd07dcd7acbd3"},
++        uint256{"5a0c2a2ca67e9bca1a7fde5b346bfd1c5e74ff9e65f24cfcb1b2b7cf49fcf0e1"},
++        uint256{"399fd309bc9481ca88b8f1616487b4621bd23bf098821a4e689dbb60087b5443"},
++        uint256{"88e088a4a5d80daeafa77a46f231e597ca201b518528fb7c0c9404ce97f191bc"},
++        uint256{"6c4b400052cc0f01f4b666937622f5d69cf2f28476d1899154133d02c2588e9e"},
++        uint256{"bf70654e2d8a9ddfd147ef0964fa3713737098d017b4aab91406ef2fc20821e7"},
++        uint256{"a223044b32d7981116f4acc19f4d6d31a90550a13f52b39f91bbc67b9ce3e7f8"},
++        uint256{"25f5bc2c31421865b569f18d0a6c10f6ede9681bbaff7732cc540e9ddb1fb7aa"},
++        uint256{"36c360db6af11bb372e0dedd532d7a0257f82b216df4a6d69c723335a5dca8be"},
++        uint256{"e0a1135c1cb7263e34a4b1606607cf8baec4961da0a8953c9333b28f4bceb986"},
++        uint256{"ce94d2ee68a905f28540d3746b1abfe21c8c9c2051812b4071faa39509710046"},
++        uint256{"072891498c6e97c9d1b0cd36e23ec91de151837b6fa9fe99779b4269b32e1402"},
++        uint256{"504d801c6c5f4dfb86b4d3f9158d7199b2dca03f2f201753f93c4ca70dd4f611"},
++        uint256{"49932d28762a7a2ccb302a30a67bbbe3511f55dbc1cfd23462dba85bef26d2a5"},
++        uint256{"7d1a824d6a4262f1275685e4677a6746d3c1a488a23ff43125635eb27e456eb4"},
++        uint256{"a5847a5c15f675a43e2c73166b589019c8e5c27aab4bf395b6187a0225e04cbc"},
++        uint256{"53be4fc13a80f404ed48dfae3d7c28531d637a136a970fb36307ac4b492f7819"},
++        uint256{"444afcd66cde269b342167f24b47d61fc002c554246c17e66c818708019e16c9"},
++        uint256{"50f80a9354c068874f82efa26d02c9c3204b5eb82b1372930e1448817566a507"},
++        uint256{"1bf46f5b83360e548c049d9d84dd45bf79b1aa67e85b684b3955e767bdd23f42"},
++        uint256{"f261131bd4466c72db9eb00fbdfa313fae574fe544b54913bcd13bbcb58ed09a"},
++        uint256{"dc74db8b76fccedc3da300c1b2d1579f001188752c4f4da21aac062e3eaf8359"},
++        uint256{"a387e467a338caddee4c4af79742db71fa183013a7fe1ede925b6e7cfbd6ca52"},
++        uint256{"2e2c275654a9aa5fdc2726f1a1c78a9e805ba6e07ea75b2f0506d40bccfc1b29"},
++        uint256{"6eed5046a1c1d8194815c51ff535f6e2d243c78d3a82e4274bf42235b1ffe85f"},
++        uint256{"d60bcd1c68bdd0a09f23a53bb768e30c2c791382d105ed1e31b48f38c0979dda"},
++        uint256{"7b2f981cafffae125bc687aaa2b963b7f259c67bef6112fff2c3651413cbbf08"},
++        uint256{"fd9d4948465efddf719d0e7c0b1ac0f4467b48a7b92c4e43671db09639e71f53"},
++        uint256{"15231cc220f6c0cf43ce6553f3a585642131b23b2c9c713a979b24c71a38d5b9"},
++        uint256{"1193662954db9cf6af5e1cffbaa241db6d606a9d344e0a61a9635c6abcb4a17f"},
++        uint256{"e4a3cd78ad1c5059b1f164c1377c27f469f9e97c2504fbf6df6a99f3fa9b1197"},
++        uint256{"608519f416b1f64b211e620b39f9e639546573ac95226c5266632174e4eb94e4"},
++        uint256{"d5b9d3ca303e972c3e42c3763246773ade9669ec5cc10f6669c962382e6962b8"},
++        uint256{"65dd894181c45e997b9ab12485d12fbaaaa3db974ce6f8e7771f13682af37cf3"},
++        uint256{"9cce5e382c0455963994bdedaa9387ffc9296ca7cd7a9dd14d6642702d709d66"},
++        uint256{"8bace8ca46479301c142a1b6525e17b81b90e4d237bd9b21c5d6a6ffb61f2284"},
++        uint256{"c3fc4bd38ea37abd728617d7234d6a6ec20475ae649c739e6950a6d295a03060"},
++        uint256{"eb7c3a788135bd2966cc849d1971c82819f28da59cd4e767dd6df60b9d61a30a"},
++        uint256{"2e40a7e2bec67d4a1bde651ce65dc074c580f13962dc7c4feae0b55ee05f8f59"},
++        uint256{"9cd45535ca1934ea21630cc7d0462d166a8ce39c3d4a6680af6ffcb806b28f8d"},
++        uint256{"66b16911c73b4efebce4ef44db831513c7aac279f93d42914e147e6f7ab15078"},
++        uint256{"00824844bc8ec901f63903f0f3090a023cc78689ec269985551bb17ce724af15"},
++        uint256{"7590c21a50b683af1c18a4175dd1a630a43590516c14dbbb1294f0e780f745bc"},
++        uint256{"b94e1b7c775c1c51c6692cff5e238d934deb42b97b59ba9a6baaf096c795acb6"},
++        uint256{"856c7f25895aed3538f66edff45fc1ad6cc5217187a80b2126b3ea4c11ba5f84"},
++        uint256{"40106050d7265e5eb28a098d90d798995ff4a9cba245201bf21854a9bda456b4"},
++        uint256{"1b29080ce22a0401c8cf8720f67ef91be1cbae5dd8bfbdf821a88e5fa1800b40"},
++        uint256{"71e0d1e9c21b0c9d4aec1d2bd9ee51b3e6cea97c7b5a6b0f0cc3bdca2a353bb0"}},
++    .dns_seeds = {},
++    .fixed_seeds = {},
++};
++static const QgtmLaunch QGTM_TEST_LAUNCH{
++    .final = false,
++    .text = "quagentum test placeholder - not launched",
++    .time = 0,
++    .nonce = 0,
++    .bits = 0x2003ffff,
++    .hash = "f1c4e6c19376f687b4347d85b64a32e8c9bc127179a784a7e68c7ac3db3a5775",
++    .founding_roots = {
++        uint256{"255f344d865c2e28c8042eb5ca9eede3b9cb37c7b635b4988c61bbd39c5653d8"},
++        uint256{"cccf963684f547fd87cfdd2eff75ac9815740dd5381ed1f519e3561dbbb4e7c7"},
++        uint256{"b979b7cafda655a45f28bceb3b6c4116dde7341c7b15ff516200b7ceacf4f203"},
++        uint256{"3d1f3a5103b180b87ff026731794b8abbc5bb7310248587bf3e827405c801542"},
++        uint256{"ad7eb8a56dad5efc99a239880af7f0b666cc1665e605a6e074a1aa33b72bd602"},
++        uint256{"0ece6278856b942d5bd2f5272e1948a2a85159924ee9dbbca408dae1340d7af5"},
++        uint256{"e982f64109a1aeaf29480edb0aa8993c78de26bb6142cc619402873afa437993"},
++        uint256{"5d03cb8cb51157c043f42bd4eb6ce7b9f050b387a1e0522658b8b95e6ebfde19"},
++        uint256{"cd04a9305ee5c2d7884695fd4b38fe9178450cb14170e46a49847d5928c591a3"},
++        uint256{"6b0feff236eedb8328011c865c3fbfb1b29ae316ceb6a4298591ac8f82c64a46"},
++        uint256{"f6cbcb5879bfa0b18e641bdd8c737ca95402f5b9108bd632dbd3b99b542d0583"},
++        uint256{"bd4616f6b9b210d3f83fd61ccd6b313b8304533bffc21db67ace412f15e20e6c"},
++        uint256{"ac47d6244885c28bb0cd1e126c6e5a03dcd62878005c48dd60fdc68f8bde77f7"},
++        uint256{"807de218d67505af9fb3db7cad8a846419c04d2647f7e434006f30429d81ebb3"},
++        uint256{"4501b9753e608119c7243d65b57a1a87f25c481e329f1d4e8359bba64cd46479"},
++        uint256{"b6aa19b7bf065c7a19b02dc39b81ac895b09218fa30b375ee9dd5fe92b8bfdb0"},
++        uint256{"69b6fd49ebacd80358e8dc9b4ccb3e00b3b2ffb2a8303bb55ee0b467f27737f2"},
++        uint256{"d5e0c4547be6d5c16e251390f3d0ef04407d027f8015fa3798f0c144da7df427"},
++        uint256{"dbb75aa009542e81fac1dd78f672f73f0ff4d25ae5481154c950b8c5f2ecd6f2"},
++        uint256{"e0d19b8f750621c07322c775067e759b3b2bfa1a3f8344902934d03359dbbbf8"},
++        uint256{"538d114c6dfa4dd1aa574701f7c79c9d1f0332f030ae2a42f7131d4f9cf1346c"},
++        uint256{"37e533bd7923b383c260b21a28fe0c81ee5eccadf013cf01a690419722ed5fbe"},
++        uint256{"3d54f192ed3b0aae4c9cee8c9e3ec63fbc899852bff17771b49ee7898e86fdd1"},
++        uint256{"09e5bf90ad3690528bcec9df99c369feca61bca5dcf9c17cce3210a3533ae822"},
++        uint256{"ae97595ccb85fa984bbeff6336550ece3ac42c13eb01c7cd379801bbf4f3b84c"},
++        uint256{"cfadae3b467c71e40e56344e1151a2e3dd603f01ac5ee9473e75740e89c5dedd"},
++        uint256{"249c1f007a6fb2ac68fac9c5de6da1e4b0c829f67c07a5bccdeb0f46e8e8b5c9"},
++        uint256{"86df8e9ad2d3e3fbc2729c6c777f25b55c9834be7261eedaf57417b7686c17ba"},
++        uint256{"974aa76d28999300ec6040196b6223e68846d53943a50dddcd21f8aa399d300b"},
++        uint256{"65d8c497b83d764757eb5ffc4d292deb99e2846f385a57aee8c657bfd0391245"},
++        uint256{"14c71e8ae40e3f9fbdf23b4fc3dbb2a37d696a71c0ad49dcf268b723963794c8"},
++        uint256{"b27482150c4d45234bc59c7bfef4b202e84d659295f5cefd094859d5f2813fa8"},
++        uint256{"2df049355b75a36897192920826f744f0ad92c0d38e015b27a6f80cbfe0ea2cc"},
++        uint256{"3d0f633c0ba206ead24e4ebd8d3481187cc911f4c6c451cd6873737fff0b98b7"},
++        uint256{"d2a1aea379ecc23cb009a270bf30dad3e6729dc42ef7e12bc4f5fde63b5e51b1"},
++        uint256{"71bb5b05ef00c0eac1f68f6c1c21f216bc89ba63ef530a96615ee451dc900962"},
++        uint256{"741a038424bb0e5f433996ab5e08ed33b731bb5c05b2d4b5b018b3cb08dc72e0"},
++        uint256{"4521a749e1dd93cbd04e60e077da7ac6aaa655d5fdeaf5effb6f3fd40aa86000"},
++        uint256{"17f4ea0837c7c9de36a52608063faa140fe8a55a1b42fb2101c1e2894ab35d36"},
++        uint256{"4f895154984607d2d299868e63fae591841a9f5703c43ae1a5db2f15e8f4c249"},
++        uint256{"640e298e7e995f3f719733dec40599c700f0ab5866390bd5715585abd4655eea"},
++        uint256{"d4ca313d11a88687ee230a8b5e760da40863fdd18aadcef1e1213d24681c3bf3"},
++        uint256{"b1135fb870faeddaf9307a24d2a19652ac95df92042d76e7039576910dedd2cb"},
++        uint256{"9adce496f39ffa9d54c3b3537b426c44fbf54f2fdf5564d82933b6c92876100c"},
++        uint256{"16662048c3be03c278339e08cbaa97291a4176502b566fe38fd9922a7697bf0c"},
++        uint256{"d874c39ff78174c26cda77b6f24661403b09328a78122327b2df19e474393b1b"},
++        uint256{"764581a423933eb98674c0cc96b11c4dbae1d27ea64491ae4200476d6304f1b7"},
++        uint256{"127dc2eeee4cd8dbae8e0b711c5238468af342f91d19352789a2632953bd98fc"}},
++    .dns_seeds = {},
++    .fixed_seeds = {},
++};
+diff --git a/src/rpc/mining.cpp b/src/rpc/mining.cpp
+index c829b85..08341ed 100644
+--- a/src/rpc/mining.cpp
++++ b/src/rpc/mining.cpp
+@@ -874,6 +874,17 @@ static RPCHelpMan getblocktemplate()
+         throw JSONRPCError(RPC_INVALID_PARAMETER, "getblocktemplate must be called with the segwit rule set (call with {\"rules\": [\"segwit\"]})");
+     }
+ 
++    // Before the launch time no block can be valid: block 1 must be later than the first block, whose
++    // time is the launch time, and no block may be more than nMaxFutureBlockTime ahead of the clock.
++    // A template now would only make miners hash for nothing.
++    if (consensusParams.fPostQuantum) {
++        const CBlockIndex* tip_index{CHECK_NONFATAL(chainman.m_blockman.LookupBlockIndex(tip))};
++        const int64_t opens{tip_index->GetMedianTimePast() + 1 - consensusParams.nMaxFutureBlockTime};
++        if (TicksSinceEpoch<std::chrono::seconds>(NodeClock::now()) < opens) {
++            throw JSONRPCError(RPC_CLIENT_IN_INITIAL_DOWNLOAD, strprintf("The chain has not started: no block can be valid before %s", FormatISO8601DateTime(opens)));
++        }
++    }
++
+     // Update block
+     static CBlockIndex* pindexPrev;
+     static int64_t time_start;
+diff --git a/src/test/CMakeLists.txt b/src/test/CMakeLists.txt
+index 0980a38..c64438f 100644
+--- a/src/test/CMakeLists.txt
++++ b/src/test/CMakeLists.txt
+@@ -55,6 +55,7 @@ add_executable(test_bitcoin
+   key_io_tests.cpp
+   key_tests.cpp
+   lab_tests.cpp
++  qgtm_tests.cpp
+   logging_tests.cpp
+   mempool_tests.cpp
+   merkle_tests.cpp
+diff --git a/src/test/fuzz/work_subsidy.cpp b/src/test/fuzz/work_subsidy.cpp
+index 43d8022..673b487 100644
+--- a/src/test/fuzz/work_subsidy.cpp
++++ b/src/test/fuzz/work_subsidy.cpp
+@@ -27,7 +27,7 @@ std::vector<std::unique_ptr<const CChainParams>> g_params;
+ void initialize_work_subsidy()
+ {
+     static const ArgsManager args;
+-    for (const ChainType t : {ChainType::LAB, ChainType::LABREG}) g_params.push_back(CreateChainParams(args, t));
++    for (const ChainType t : {ChainType::LAB, ChainType::LABREG, ChainType::QGTMTEST, ChainType::QGTM}) g_params.push_back(CreateChainParams(args, t));
+ }
+ } // namespace
+ 
+diff --git a/src/test/qgtm_tests.cpp b/src/test/qgtm_tests.cpp
+new file mode 100644
+index 0000000..043ea51
+--- /dev/null
++++ b/src/test/qgtm_tests.cpp
+@@ -0,0 +1,194 @@
++// Copyright (c) 2026 The Quagentum developers
++// Distributed under the MIT software license, see the accompanying
++// file COPYING or http://www.opensource.org/licenses/mit-license.php.
++
++#include <arith_uint256.h>
++#include <chainparams.h>
++#include <consensus/amount.h>
++#include <kernel/chainparams.h>
++#include <pow.h>
++#include <script/script.h>
++#include <test/util/setup_common.h>
++#include <util/chaintype.h>
++#include <util/strencodings.h>
++#include <chainparamsbase.h>
++
++#include <boost/test/unit_test.hpp>
++
++#include <cmath>
++#include <memory>
++#include <set>
++#include <string>
++#include <vector>
++
++namespace {
++const std::vector<ChainType> QUAGENTUM{ChainType::LAB, ChainType::LABREG, ChainType::QGTMTEST, ChainType::QGTM};
++const std::vector<ChainType> UPSTREAM{ChainType::MAIN, ChainType::TESTNET, ChainType::TESTNET4, ChainType::SIGNET, ChainType::REGTEST};
++
++std::unique_ptr<const CChainParams> Make(ChainType t) { return CreateChainParams(ArgsManager{}, t); }
++} // namespace
++
++BOOST_FIXTURE_TEST_SUITE(qgtm_tests, BasicTestingSetup)
++
++// Four networks, none of which a node of another network (ours or Bitcoin's) accepts.
++BOOST_AUTO_TEST_CASE(networks_are_distinct)
++{
++    std::set<std::string> magic, hrp, genesis, names, b58;
++    std::set<uint16_t> ports;
++    for (const ChainType t : QUAGENTUM) {
++        const auto p{Make(t)};
++        BOOST_CHECK(p->GetChainType() == t);
++        BOOST_CHECK(GetNetworkForMagic(p->MessageStart()) == t);
++        BOOST_CHECK(ChainTypeFromString(p->GetChainTypeString()) == t);
++        for (const uint8_t b : p->MessageStart()) BOOST_CHECK(b & 0x80); // never valid ASCII, like Bitcoin's
++        BOOST_CHECK(magic.insert(HexStr(p->MessageStart())).second);
++        BOOST_CHECK(ports.insert(p->GetDefaultPort()).second);
++        BOOST_CHECK(hrp.insert(p->Bech32HRP()).second);
++        BOOST_CHECK(genesis.insert(p->GenesisBlock().GetHash().GetHex()).second);
++        BOOST_CHECK(names.insert(p->GetChainTypeString()).second);
++        BOOST_CHECK(b58.insert(HexStr(p->Base58Prefix(CChainParams::PUBKEY_ADDRESS))).second);
++        BOOST_CHECK(!p->IsTestChain() == (t == ChainType::LAB || t == ChainType::QGTM || t == ChainType::QGTMTEST));
++        BOOST_CHECK(p->IsMockableChain() == (t == ChainType::LABREG));
++        BOOST_CHECK(p->GetConsensus().fPostQuantum);
++    }
++    for (const ChainType t : UPSTREAM) {
++        const auto p{Make(t)};
++        BOOST_CHECK(!magic.contains(HexStr(p->MessageStart())));
++        BOOST_CHECK(!ports.contains(p->GetDefaultPort()));
++        BOOST_CHECK(!hrp.contains(p->Bech32HRP()));
++        BOOST_CHECK(!genesis.contains(p->GenesisBlock().GetHash().GetHex()));
++        BOOST_CHECK(!p->GetConsensus().fPostQuantum);
++    }
++    // The RPC ports differ too, so two nodes of different networks can run side by side.
++    std::set<uint16_t> rpc;
++    for (const ChainType t : QUAGENTUM) BOOST_CHECK(rpc.insert(CreateBaseChainParams(t)->RPCPort()).second);
++    for (const ChainType t : QUAGENTUM) BOOST_CHECK(!ports.contains(CreateBaseChainParams(t)->RPCPort()));
++}
++
++// The rules Bitcoin activated at a height apply from the start on every network, and the
++// four networks run the same rules: only names, prefixes, first block and founding keys differ.
++BOOST_AUTO_TEST_CASE(same_rules_on_every_network)
++{
++    const auto lab{Make(ChainType::LAB)};
++    const auto& l{lab->GetConsensus()};
++    for (const ChainType t : QUAGENTUM) {
++        const auto p{Make(t)};
++        const auto& c{p->GetConsensus()};
++        BOOST_CHECK_EQUAL(c.BIP34Height, 1);
++        BOOST_CHECK_EQUAL(c.BIP65Height, 1);
++        BOOST_CHECK_EQUAL(c.BIP66Height, 1);
++        BOOST_CHECK_EQUAL(c.CSVHeight, 1);
++        BOOST_CHECK_EQUAL(c.SegwitHeight, 0);
++        BOOST_CHECK_EQUAL(c.vDeployments[Consensus::DEPLOYMENT_TAPROOT].nStartTime, Consensus::BIP9Deployment::ALWAYS_ACTIVE);
++        BOOST_CHECK_EQUAL(c.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nStartTime, Consensus::BIP9Deployment::NEVER_ACTIVE);
++        BOOST_CHECK(!CheckQuagentumConsensus(c));
++        if (t == ChainType::LABREG) continue; // labreg: a trivial difficulty and short periods on purpose
++        BOOST_CHECK_EQUAL(c.nMaxSupply, l.nMaxSupply);
++        BOOST_CHECK_EQUAL(c.nMaxBlockSubsidy, l.nMaxBlockSubsidy);
++        BOOST_CHECK_EQUAL(c.nSubsidyUnit, l.nSubsidyUnit);
++        BOOST_CHECK_EQUAL(c.nSubsidyUnitWork, l.nSubsidyUnitWork);
++        BOOST_CHECK_EQUAL(c.nPowTargetSpacing, l.nPowTargetSpacing);
++        BOOST_CHECK_EQUAL(c.nMaxFutureBlockTime, l.nMaxFutureBlockTime);
++        BOOST_CHECK_EQUAL(c.nAsertHalfLife, l.nAsertHalfLife);
++        BOOST_CHECK_EQUAL(c.nRxKeyInterval, l.nRxKeyInterval);
++        BOOST_CHECK_EQUAL(c.nRxKeyLag, l.nRxKeyLag);
++        BOOST_CHECK(c.powLimit == l.powLimit);
++        BOOST_CHECK_EQUAL(c.nFoundingRotation, l.nFoundingRotation);
++        BOOST_CHECK_EQUAL(c.nFoundingLastHeight, l.nFoundingLastHeight);
++        BOOST_REQUIRE_EQUAL(c.vFoundingOutputs.size(), l.vFoundingOutputs.size());
++        BOOST_CHECK_EQUAL(c.vFoundingOutputs[0].bps, l.vFoundingOutputs[0].bps);
++        BOOST_CHECK_EQUAL(c.vFoundingOutputs[0].scripts.size(), l.vFoundingOutputs[0].scripts.size());
++        if (t != ChainType::LAB) BOOST_CHECK(c.vFoundingOutputs[0].scripts != l.vFoundingOutputs[0].scripts);
++    }
++}
++
++// The shared check names each kind of broken value instead of letting it through.
++BOOST_AUTO_TEST_CASE(check_rejects_bad_values)
++{
++    const auto lab{Make(ChainType::LAB)};
++    const Consensus::Params good{lab->GetConsensus()};
++    BOOST_CHECK(!CheckQuagentumConsensus(good));
++    const auto rejects{[&](auto change) { Consensus::Params c{good}; change(c); return CheckQuagentumConsensus(c).has_value(); }};
++    BOOST_CHECK(rejects([](auto& c) { c.fPostQuantum = false; }));
++    BOOST_CHECK(rejects([](auto& c) { c.fPowRandomX = false; }));
++    BOOST_CHECK(rejects([](auto& c) { c.fPowAllowMinDifficultyBlocks = true; }));
++    BOOST_CHECK(rejects([](auto& c) { c.fPowNoRetargeting = true; }));
++    BOOST_CHECK(rejects([](auto& c) { c.nMaxSupply = MAX_MONEY + 1; }));
++    BOOST_CHECK(rejects([](auto& c) { c.nMaxSupply = 0; }));
++    BOOST_CHECK(rejects([](auto& c) { c.nMaxBlockSubsidy = 0; }));
++    BOOST_CHECK(rejects([](auto& c) { c.nMaxBlockSubsidy = c.nMaxSupply + 1; }));
++    BOOST_CHECK(rejects([](auto& c) { c.nSubsidyUnitWork = 0; }));
++    BOOST_CHECK(rejects([](auto& c) { c.nPowTargetSpacing = 0; }));
++    BOOST_CHECK(rejects([](auto& c) { c.nMaxFutureBlockTime = 0; }));
++    BOOST_CHECK(rejects([](auto& c) { c.nMaxFutureBlockTime = 601; }));
++    BOOST_CHECK(rejects([](auto& c) { c.vFoundingOutputs[0].scripts.pop_back(); }));
++    BOOST_CHECK(rejects([](auto& c) { auto s{c.vFoundingOutputs[0].scripts.back()}; s.back() ^= 1; c.vFoundingOutputs[0].scripts.push_back(s); }));
++    BOOST_CHECK(rejects([](auto& c) { c.nMaxFutureBlockTime = 2 * 60 * 60; }));
++    BOOST_CHECK(!rejects([](auto& c) { c.nMaxFutureBlockTime = 600; }));
++    BOOST_CHECK(rejects([](auto& c) { c.nAsertHalfLife = 0; }));
++    BOOST_CHECK(rejects([](auto& c) { c.nRxKeyLag = c.nRxKeyInterval; }));
++    BOOST_CHECK(rejects([](auto& c) { c.nRxKeyLag = 0; }));
++    BOOST_CHECK(rejects([](auto& c) { c.nFoundingRotation = 0; }));
++    BOOST_CHECK(rejects([](auto& c) { c.nFoundingLastHeight = 0; }));
++    BOOST_CHECK(rejects([](auto& c) { c.nFoundingLastHeight = 48 * 21'875 + 1; })); // one period more than addresses
++    BOOST_CHECK(rejects([](auto& c) { c.vFoundingOutputs[0].scripts.pop_back(); }));
++    BOOST_CHECK(rejects([](auto& c) { c.vFoundingOutputs[0].scripts[1] = c.vFoundingOutputs[0].scripts[0]; }));
++    BOOST_CHECK(rejects([](auto& c) { c.vFoundingOutputs[0].scripts[3].pop_back(); }));
++    BOOST_CHECK(rejects([](auto& c) { c.vFoundingOutputs[0].scripts[3][0] = OP_1; }));
++    BOOST_CHECK(rejects([](auto& c) { c.vFoundingOutputs[0].bps = 0; }));
++    BOOST_CHECK(rejects([](auto& c) { c.vFoundingOutputs[0].bps = 10000; }));
++    BOOST_CHECK(rejects([](auto& c) { c.vFoundingOutputs.push_back(c.vFoundingOutputs[0]); })); // same scripts twice
++    BOOST_CHECK(rejects([](auto& c) { c.BIP34Height = 2; }));
++    BOOST_CHECK(rejects([](auto& c) { c.SegwitHeight = 1; }));
++    BOOST_CHECK(rejects([](auto& c) { c.CSVHeight = 100; }));
++    BOOST_CHECK(rejects([](auto& c) { c.vDeployments[Consensus::DEPLOYMENT_TAPROOT].nStartTime = 0; }));
++    BOOST_CHECK(rejects([](auto& c) { c.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nStartTime = 0; }));
++    // No founding share at all is a valid choice (the subsidy then goes to the miner only).
++    BOOST_CHECK(!rejects([](auto& c) { c.vFoundingOutputs.clear(); c.nFoundingRotation = 0; }));
++}
++
++// A public network runs only once its launch values are final (kernel/qgtm_launch.inc).
++BOOST_AUTO_TEST_CASE(launch_state)
++{
++    BOOST_CHECK(Make(ChainType::LAB)->IsLaunched());
++    BOOST_CHECK(Make(ChainType::LABREG)->IsLaunched());
++    for (const ChainType t : {ChainType::QGTMTEST, ChainType::QGTM}) {
++        const auto p{Make(t)};
++        // Placeholders have no launch time; a final first block has one and meets its own target.
++        BOOST_CHECK_EQUAL(p->IsLaunched(), p->GenesisBlock().nTime != 0);
++        BOOST_CHECK_EQUAL(p->GenesisBlock().vtx.at(0)->GetValueOut(), 0);
++        BOOST_CHECK(p->GenesisBlock().vtx.at(0)->vout.at(0).scriptPubKey.IsUnspendable());
++        BOOST_CHECK_EQUAL(p->GetConsensus().nAsertAnchorTime, p->GenesisBlock().GetBlockTime());
++        BOOST_CHECK_EQUAL(p->GetConsensus().nAsertAnchorBits, p->GenesisBlock().nBits);
++    }
++}
++
++// What the starting difficulty and the genesis time mean under the qgtm rules. A test PC
++// (441 H/s) finds a block in 120 s at 0x1f013d07; the first block's time is the launch time.
++BOOST_AUTO_TEST_CASE(asert_launch_difficulty)
++{
++    Consensus::Params c{Make(ChainType::QGTM)->GetConsensus()};
++    const int64_t launch{1'800'000'000};
++    c.nAsertAnchorTime = launch;
++    c.nAsertAnchorBits = 0x1f013d07;
++    const auto target{[](uint32_t bits) { return arith_uint256{}.SetCompact(bits); }};
++    const double anchor{target(c.nAsertAnchorBits).getdouble()};
++    const double expected_hashes{std::pow(2.0, 256) / anchor};
++    BOOST_CHECK_CLOSE(expected_hashes / 120, 441, 0.5);
++    // Mined on schedule: the difficulty stays.
++    BOOST_CHECK_EQUAL(AsertNextWork(0, launch, c), c.nAsertAnchorBits);
++    BOOST_CHECK_EQUAL(AsertNextWork(720, launch + 720 * 120, c), c.nAsertAnchorBits);
++    // The first block one hour late (a genesis made an hour before launch, recommended): about
++    // 1.41 times easier, which the next blocks take back.
++    BOOST_CHECK_CLOSE(target(AsertNextWork(0, launch + 3600, c)).getdouble() / anchor, std::sqrt(2.0), 0.1);
++    // A genesis four days stale: 48 half-lives, so the second block falls to the easiest allowed
++    // difficulty. This is why the genesis time must be the announced launch time.
++    BOOST_CHECK_EQUAL(AsertNextWork(0, launch + 4 * 86400, c), UintToArith256(c.powLimit).GetCompact());
++    // From there it recovers only as blocks catch up with the schedule: a day's worth of blocks
++    // (720) by the fourth day is still at the easiest difficulty, and only after four days' worth
++    // (2,880 blocks, all of them cheap for whoever mines them) is it back.
++    BOOST_CHECK_EQUAL(AsertNextWork(720, launch + 4 * 86400, c), UintToArith256(c.powLimit).GetCompact());
++    BOOST_CHECK_EQUAL(AsertNextWork(2880, launch + 4 * 86400, c), c.nAsertAnchorBits);
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/src/util/chaintype.cpp b/src/util/chaintype.cpp
+index 7575ce7..c05500c 100644
+--- a/src/util/chaintype.cpp
++++ b/src/util/chaintype.cpp
+@@ -25,6 +25,10 @@ std::string ChainTypeToString(ChainType chain)
+         return "lab";
+     case ChainType::LABREG:
+         return "labreg";
++    case ChainType::QGTM:
++        return "qgtm";
++    case ChainType::QGTMTEST:
++        return "qgtmtest";
+     }
+     assert(false);
+ }
+@@ -45,6 +49,10 @@ std::optional<ChainType> ChainTypeFromString(std::string_view chain)
+         return ChainType::LAB;
+     } else if (chain == "labreg") {
+         return ChainType::LABREG;
++    } else if (chain == "qgtm") {
++        return ChainType::QGTM;
++    } else if (chain == "qgtmtest") {
++        return ChainType::QGTMTEST;
+     } else {
+         return std::nullopt;
+     }
+diff --git a/src/util/chaintype.h b/src/util/chaintype.h
+index 8fa6de3..1884666 100644
+--- a/src/util/chaintype.h
++++ b/src/util/chaintype.h
+@@ -16,6 +16,8 @@ enum class ChainType {
+     TESTNET4,
+     LAB,
+     LABREG,
++    QGTM,     //!< Quagentum main network
++    QGTMTEST, //!< Quagentum public test network
+ };
+ 
+ std::string ChainTypeToString(ChainType chain);
+-- 
+2.43.0
+

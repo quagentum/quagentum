@@ -1,0 +1,1723 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Mon, 28 Dec 2026 14:37:58 +0000
+Subject: [PATCH 41/46] Remove Bitcoin Core's GitHub templates and CI from the
+ node folder
+
+The node is a subfolder of the Quagentum repository. GitHub reads .github only at the
+repository root, so these files never ran here; their issue and pull request templates
+sent security reports and contributions to Bitcoin Core. Quagentum's own templates and
+reporting channel are at the repository root.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .github/ISSUE_TEMPLATE/bug.yml                |  92 ---
+ .github/ISSUE_TEMPLATE/config.yml             |   8 -
+ .github/ISSUE_TEMPLATE/feature_request.yml    |  36 --
+ .github/ISSUE_TEMPLATE/good_first_issue.yml   |  44 --
+ .github/ISSUE_TEMPLATE/gui_issue.yml          |  18 -
+ .github/PULL_REQUEST_TEMPLATE.md              |  43 --
+ .github/actions/cache/restore/action.yml      |  55 --
+ .../actions/cache/restore/internal/action.yml |  43 --
+ .github/actions/cache/save/action.yml         |  47 --
+ .../actions/cache/save/internal/action.yml    |  28 -
+ .github/actions/clear-files/action.yml        |  12 -
+ .github/actions/configure-docker/action.yml   |  56 --
+ .../actions/configure-environment/action.yml  |  27 -
+ .github/ci-test-each-commit-exec.py           |  71 ---
+ .github/ci-windows-cross.py                   | 163 -----
+ .github/ci-windows.py                         | 234 -------
+ .github/workflows/ci.yml                      | 592 ------------------
+ 17 files changed, 1569 deletions(-)
+ delete mode 100644 .github/ISSUE_TEMPLATE/bug.yml
+ delete mode 100644 .github/ISSUE_TEMPLATE/config.yml
+ delete mode 100644 .github/ISSUE_TEMPLATE/feature_request.yml
+ delete mode 100644 .github/ISSUE_TEMPLATE/good_first_issue.yml
+ delete mode 100644 .github/ISSUE_TEMPLATE/gui_issue.yml
+ delete mode 100644 .github/PULL_REQUEST_TEMPLATE.md
+ delete mode 100644 .github/actions/cache/restore/action.yml
+ delete mode 100644 .github/actions/cache/restore/internal/action.yml
+ delete mode 100644 .github/actions/cache/save/action.yml
+ delete mode 100644 .github/actions/cache/save/internal/action.yml
+ delete mode 100644 .github/actions/clear-files/action.yml
+ delete mode 100644 .github/actions/configure-docker/action.yml
+ delete mode 100644 .github/actions/configure-environment/action.yml
+ delete mode 100755 .github/ci-test-each-commit-exec.py
+ delete mode 100755 .github/ci-windows-cross.py
+ delete mode 100755 .github/ci-windows.py
+ delete mode 100644 .github/workflows/ci.yml
+
+diff --git a/.github/ISSUE_TEMPLATE/bug.yml b/.github/ISSUE_TEMPLATE/bug.yml
+deleted file mode 100644
+index 7c894ab..0000000
+--- a/.github/ISSUE_TEMPLATE/bug.yml
++++ /dev/null
+@@ -1,92 +0,0 @@
+-name: Bug report
+-description: Submit a new bug report.
+-labels: [bug]
+-body:
+-  - type: markdown
+-    attributes:
+-      value: |
+-        ## This issue tracker is only for technical issues related to Bitcoin Core.
+-
+-        * General bitcoin questions and/or support requests should use Bitcoin StackExchange at https://bitcoin.stackexchange.com.
+-        * For reporting security issues, please read instructions at https://bitcoincore.org/en/contact/.
+-        * If the node is "stuck" during sync or giving "block checksum mismatch" errors, please ensure your hardware is stable by running `memtest` and observe CPU temperature with a load-test tool such as `linpack` before creating an issue.
+-
+-        ----
+-  - type: checkboxes
+-    attributes:
+-      label: Is there an existing issue for this?
+-      description: Please search to see if an issue already exists for the bug you encountered.
+-      options:
+-      - label: I have searched the existing issues
+-        required: true
+-  - type: textarea
+-    id: current-behaviour
+-    attributes:
+-      label: Current behaviour
+-      description: Tell us what went wrong
+-    validations:
+-      required: true
+-  - type: textarea
+-    id: expected-behaviour
+-    attributes:
+-      label: Expected behaviour
+-      description: Tell us what you expected to happen
+-    validations:
+-      required: true
+-  - type: textarea
+-    id: reproduction-steps
+-    attributes:
+-      label: Steps to reproduce
+-      description: |
+-        Tell us how to reproduce your bug. Please attach related screenshots if necessary.
+-        * Run-time or compile-time configuration options
+-        * Actions taken
+-    validations:
+-      required: true
+-  - type: textarea
+-    id: logs
+-    attributes:
+-      label: Relevant log output
+-      description: |
+-        Please copy and paste any relevant log output or attach a debug log file.
+-
+-        You can find the debug.log in your [data dir.](https://github.com/bitcoin/bitcoin/blob/master/doc/files.md#data-directory-location)
+-
+-        Please be aware that the debug log might contain personally identifying information.
+-    validations:
+-      required: false
+-  - type: dropdown
+-    attributes:
+-      label: How did you obtain Bitcoin Core
+-      multiple: false
+-      options:
+-        - Compiled from source
+-        - Pre-built binaries
+-        - Package manager
+-        - Other
+-    validations:
+-      required: true
+-  - type: input
+-    id: core-version
+-    attributes:
+-      label: What version of Bitcoin Core are you using?
+-      description: Run `bitcoind --version` or in Bitcoin-QT use `Help > About Bitcoin Core`
+-      placeholder: e.g. v24.0.1 or master@e1bf547
+-    validations:
+-      required: true
+-  - type: input
+-    id: os
+-    attributes:
+-      label: Operating system and version
+-      placeholder: e.g. "MacOS 26.0" or "Ubuntu 26.04 LTS"
+-    validations:
+-      required: true
+-  - type: textarea
+-    id: machine-specs
+-    attributes:
+-      label: Machine specifications
+-      description: |
+-        What are the specifications of the host machine?
+-        e.g. OS/CPU and disk type, network connectivity
+-    validations:
+-      required: false
+diff --git a/.github/ISSUE_TEMPLATE/config.yml b/.github/ISSUE_TEMPLATE/config.yml
+deleted file mode 100644
+index 4037028..0000000
+--- a/.github/ISSUE_TEMPLATE/config.yml
++++ /dev/null
+@@ -1,8 +0,0 @@
+-blank_issues_enabled: true
+-contact_links:
+-  - name: Bitcoin Core Security Policy
+-    url: https://github.com/bitcoin/bitcoin/blob/master/SECURITY.md
+-    about: View security policy
+-  - name: Bitcoin Core Developers
+-    url: https://bitcoincore.org
+-    about: Bitcoin Core homepage
+diff --git a/.github/ISSUE_TEMPLATE/feature_request.yml b/.github/ISSUE_TEMPLATE/feature_request.yml
+deleted file mode 100644
+index 4622fd9..0000000
+--- a/.github/ISSUE_TEMPLATE/feature_request.yml
++++ /dev/null
+@@ -1,36 +0,0 @@
+-name: Feature Request
+-description: Suggest an idea for this project.
+-labels: [Feature]
+-body:
+-  - type: textarea
+-    id: feature
+-    attributes:
+-      label: Please describe the feature you'd like to see added.
+-      description: Attach screenshots or logs if applicable.
+-    validations:
+-      required: true
+-  - type: textarea
+-    id: related-problem
+-    attributes:
+-      label: Is your feature related to a problem, if so please describe it.
+-      description: Attach screenshots or logs if applicable.
+-    validations:
+-      required: false
+-  - type: textarea
+-    id: solution
+-    attributes:
+-      label: Describe the solution you'd like
+-    validations:
+-      required: false
+-  - type: textarea
+-    id: alternatives
+-    attributes:
+-      label: Describe any alternatives you've considered
+-    validations:
+-      required: false
+-  - type: textarea
+-    id: additional-context
+-    attributes:
+-      label: Please leave any additional context
+-    validations:
+-      required: false
+diff --git a/.github/ISSUE_TEMPLATE/good_first_issue.yml b/.github/ISSUE_TEMPLATE/good_first_issue.yml
+deleted file mode 100644
+index 2a486b3..0000000
+--- a/.github/ISSUE_TEMPLATE/good_first_issue.yml
++++ /dev/null
+@@ -1,44 +0,0 @@
+-name: Good First Issue
+-description: (Regular devs only) Suggest a new good first issue
+-labels: [good first issue]
+-body:
+-  - type: markdown
+-    attributes:
+-      value: |
+-        Please add the label "good first issue" manually before or after opening
+-
+-        A good first issue is an uncontroversial issue, that has a relatively unique and obvious solution
+-
+-        Motivate the issue and explain the solution briefly
+-  - type: textarea
+-    id: motivation
+-    attributes:
+-      label: Motivation
+-      description: Motivate the issue
+-    validations:
+-      required: true
+-  - type: textarea
+-    id: solution
+-    attributes:
+-      label: Possible solution
+-      description: Describe a possible solution
+-    validations:
+-      required: false
+-  - type: textarea
+-    id: useful-skills
+-    attributes:
+-      label: Useful Skills
+-      description: For example, “`std::thread`”, “Qt6 GUI and async GUI design” or “basic understanding of Bitcoin mining and the Bitcoin Core RPC interface”.
+-      value: |
+-        * Compiling Bitcoin Core from source
+-        * Running the C++ unit tests and the Python functional tests
+-        * ...
+-  - type: textarea
+-    attributes:
+-      label: Guidance for new contributors
+-      description: Please leave this to automatically add the footer for new contributors
+-      value: |
+-        Want to work on this issue?
+-
+-        For guidance on contributing, please read [CONTRIBUTING.md](https://github.com/bitcoin/bitcoin/blob/master/CONTRIBUTING.md) before opening your pull request.
+-
+diff --git a/.github/ISSUE_TEMPLATE/gui_issue.yml b/.github/ISSUE_TEMPLATE/gui_issue.yml
+deleted file mode 100644
+index 4fe578e..0000000
+--- a/.github/ISSUE_TEMPLATE/gui_issue.yml
++++ /dev/null
+@@ -1,18 +0,0 @@
+-name: Issue or feature request related to the GUI
+-description: Any report, issue or feature request related to the GUI
+-labels: [GUI]
+-body:
+-- type: checkboxes
+-  id: acknowledgement
+-  attributes:
+-    label: Issues, reports or feature requests related to the GUI should be opened directly on the GUI repo
+-    description: https://github.com/bitcoin-core/gui/issues/
+-    options:
+-      - label: I still think this issue should be opened here
+-        required: true
+-- type: textarea
+-  id: gui-request
+-  attributes:
+-    label: Report
+-  validations:
+-    required: true
+diff --git a/.github/PULL_REQUEST_TEMPLATE.md b/.github/PULL_REQUEST_TEMPLATE.md
+deleted file mode 100644
+index ae92fc7..0000000
+--- a/.github/PULL_REQUEST_TEMPLATE.md
++++ /dev/null
+@@ -1,43 +0,0 @@
+-<!--
+-*** Please remove the following help text before submitting: ***
+-
+-Pull requests without a rationale and clear improvement may be closed
+-immediately.
+-
+-GUI-related pull requests should be opened against
+-https://github.com/bitcoin-core/gui
+-first. See CONTRIBUTING.md
+--->
+-
+-<!--
+-Please provide clear motivation for your patch and explain how it improves
+-Bitcoin Core user experience or Bitcoin Core developer experience
+-significantly:
+-
+-* Any test improvements or new tests that improve coverage are always welcome.
+-* All other changes should have accompanying unit tests (see `src/test/`) or
+-  functional tests (see `test/`). Contributors should note which tests cover
+-  modified code. If no tests exist for a region of modified code, new tests
+-  should accompany the change.
+-* Bug fixes are most welcome when they come with steps to reproduce or an
+-  explanation of the potential issue as well as reasoning for the way the bug
+-  was fixed.
+-* Features are welcome, but might be rejected due to design or scope issues.
+-  If a feature is based on a lot of dependencies, contributors should first
+-  consider building the system outside of Bitcoin Core, if possible.
+-* Refactoring changes are only accepted if they are required for a feature or
+-  bug fix or otherwise improve developer experience significantly. For example,
+-  most "code style" refactoring changes require a thorough explanation why they
+-  are useful, what downsides they have and why they *significantly* improve
+-  developer experience or avoid serious programming bugs. Note that code style
+-  is often a subjective matter. Unless they are explicitly mentioned to be
+-  preferred in the [developer notes](/doc/developer-notes.md), stylistic code
+-  changes are usually rejected.
+--->
+-
+-<!--
+-Bitcoin Core has a thorough review process and even the most trivial change
+-needs to pass a lot of eyes and requires non-zero or even substantial time
+-effort to review. There is a huge lack of active reviewers on the project, so
+-patches often sit for a long time.
+--->
+diff --git a/.github/actions/cache/restore/action.yml b/.github/actions/cache/restore/action.yml
+deleted file mode 100644
+index 2cc5b53..0000000
+--- a/.github/actions/cache/restore/action.yml
++++ /dev/null
+@@ -1,55 +0,0 @@
+-name: 'Restore Caches'
+-description: 'Restore ccache, depends sources, and built depends caches'
+-inputs:
+-  provider:
+-    description: 'The cache provider to use'
+-    required: true
+-runs:
+-  using: 'composite'
+-  steps:
+-    - name: Restore Ccache cache
+-      id: ccache-cache
+-      uses: ./.github/actions/cache/restore/internal
+-      with:
+-        path: ${{ env.CCACHE_DIR }}
+-        key: ccache-${{ env.CONTAINER_NAME }}-${{ github.run_id }}
+-        restore-keys: |
+-          ccache-${{ env.CONTAINER_NAME }}-
+-        provider: ${{ inputs.provider }}
+-
+-    - name: Restore depends sources cache
+-      id: depends-sources
+-      uses: ./.github/actions/cache/restore/internal
+-      with:
+-        path: ${{ env.SOURCES_PATH }}
+-        key: depends-sources-${{ env.CONTAINER_NAME }}-${{ env.DEPENDS_HASH }}
+-        restore-keys: |
+-          depends-sources-${{ env.CONTAINER_NAME }}-
+-        provider: ${{ inputs.provider }}
+-
+-    - name: Restore built depends cache
+-      id: depends-built
+-      uses: ./.github/actions/cache/restore/internal
+-      with:
+-        path: ${{ env.BASE_CACHE }}
+-        key: depends-built-${{ env.CONTAINER_NAME }}-${{ env.DEPENDS_HASH }}
+-        restore-keys: |
+-          depends-built-${{ env.CONTAINER_NAME }}-
+-        provider: ${{ inputs.provider }}
+-
+-    - name: Restore previous releases cache
+-      id: previous-releases
+-      uses: ./.github/actions/cache/restore/internal
+-      with:
+-        path: ${{ env.PREVIOUS_RELEASES_DIR }}
+-        key: previous-releases-${{ env.CONTAINER_NAME }}-${{ env.PREVIOUS_RELEASES_HASH }}
+-        restore-keys: |
+-          previous-releases-${{ env.CONTAINER_NAME }}-
+-        provider: ${{ inputs.provider }}
+-
+-    - name: export cache hits
+-      shell: bash
+-      run: |
+-        echo "depends-sources-cache-hit=${{ steps.depends-sources.outputs.cache-hit }}" >> $GITHUB_ENV
+-        echo "depends-built-cache-hit=${{ steps.depends-built.outputs.cache-hit }}" >> $GITHUB_ENV
+-        echo "previous-releases-cache-hit=${{ steps.previous-releases.outputs.cache-hit }}" >> $GITHUB_ENV
+diff --git a/.github/actions/cache/restore/internal/action.yml b/.github/actions/cache/restore/internal/action.yml
+deleted file mode 100644
+index 43dd206..0000000
+--- a/.github/actions/cache/restore/internal/action.yml
++++ /dev/null
+@@ -1,43 +0,0 @@
+-name: 'Cache Restore'
+-description: 'Restore a cache with WarpBuild on Warp runners and GitHub Actions cache otherwise'
+-inputs:
+-  path:
+-    description: 'A list of files, directories, and wildcard patterns to restore'
+-    required: true
+-  key:
+-    description: 'An explicit key for restoring the cache'
+-    required: true
+-  restore-keys:
+-    description: 'An ordered multiline string listing prefix-matched restore keys'
+-    required: false
+-    default: ''
+-  provider:
+-    description: 'The cache provider to use'
+-    required: true
+-outputs:
+-  cache-hit:
+-    description: 'A boolean value to indicate an exact match was found for the primary key'
+-    value: ${{ steps.warp.outputs.cache-hit || steps.gha.outputs.cache-hit }}
+-  cache-primary-key:
+-    description: 'The primary key used to restore the cache'
+-    value: ${{ steps.warp.outputs.cache-primary-key || steps.gha.outputs.cache-primary-key }}
+-runs:
+-  using: 'composite'
+-  steps:
+-    - name: Restore cache with WarpBuild
+-      id: warp
+-      if: ${{ inputs.provider == 'warp' }}
+-      uses: WarpBuilds/cache/restore@v1
+-      with:
+-        path: ${{ inputs.path }}
+-        key: ${{ inputs.key }}
+-        restore-keys: ${{ inputs.restore-keys }}
+-
+-    - name: Restore cache with GitHub Actions
+-      id: gha
+-      if: ${{ inputs.provider == 'gha' }}
+-      uses: actions/cache/restore@v5
+-      with:
+-        path: ${{ inputs.path }}
+-        key: ${{ inputs.key }}
+-        restore-keys: ${{ inputs.restore-keys }}
+diff --git a/.github/actions/cache/save/action.yml b/.github/actions/cache/save/action.yml
+deleted file mode 100644
+index 5c543b3..0000000
+--- a/.github/actions/cache/save/action.yml
++++ /dev/null
+@@ -1,47 +0,0 @@
+-name: 'Save Caches'
+-description: 'Save ccache, depends sources, and built depends caches'
+-inputs:
+-  provider:
+-    description: 'The cache provider to use'
+-    required: true
+-runs:
+-  using: 'composite'
+-  steps:
+-    - name: debug cache hit inputs
+-      shell: bash
+-      run: |
+-        echo "depends sources direct cache hit to primary key: ${{ env.depends-sources-cache-hit }}"
+-        echo "depends built direct cache hit to primary key: ${{ env.depends-built-cache-hit }}"
+-        echo "previous releases direct cache hit to primary key: ${{ env.previous-releases-cache-hit }}"
+-
+-    - name: Save Ccache cache
+-      uses: ./.github/actions/cache/save/internal
+-      if: ${{ (github.event_name == 'push') && (github.ref_name == github.event.repository.default_branch) }}
+-      with:
+-        path: ${{ env.CCACHE_DIR }}
+-        key: ccache-${{ env.CONTAINER_NAME }}-${{ github.run_id }}
+-        provider: ${{ inputs.provider }}
+-
+-    - name: Save depends sources cache
+-      uses: ./.github/actions/cache/save/internal
+-      if: ${{ (github.event_name == 'push') && (github.ref_name == github.event.repository.default_branch) && (env.depends-sources-cache-hit != 'true') }}
+-      with:
+-        path: ${{ env.SOURCES_PATH }}
+-        key: depends-sources-${{ env.CONTAINER_NAME }}-${{ env.DEPENDS_HASH }}
+-        provider: ${{ inputs.provider }}
+-
+-    - name: Save built depends cache
+-      uses: ./.github/actions/cache/save/internal
+-      if: ${{ (github.event_name == 'push') && (github.ref_name == github.event.repository.default_branch) && (env.depends-built-cache-hit != 'true' )}}
+-      with:
+-        path: ${{ env.BASE_CACHE }}
+-        key: depends-built-${{ env.CONTAINER_NAME }}-${{ env.DEPENDS_HASH }}
+-        provider: ${{ inputs.provider }}
+-
+-    - name: Save previous releases cache
+-      uses: ./.github/actions/cache/save/internal
+-      if: ${{ (github.event_name == 'push') && (github.ref_name == github.event.repository.default_branch) && (env.previous-releases-cache-hit != 'true' )}}
+-      with:
+-        path: ${{ env.PREVIOUS_RELEASES_DIR }}
+-        key: previous-releases-${{ env.CONTAINER_NAME }}-${{ env.PREVIOUS_RELEASES_HASH }}
+-        provider: ${{ inputs.provider }}
+diff --git a/.github/actions/cache/save/internal/action.yml b/.github/actions/cache/save/internal/action.yml
+deleted file mode 100644
+index 12f4156..0000000
+--- a/.github/actions/cache/save/internal/action.yml
++++ /dev/null
+@@ -1,28 +0,0 @@
+-name: 'Cache Save'
+-description: 'Save a cache with WarpBuild on Warp runners and GitHub Actions cache otherwise'
+-inputs:
+-  path:
+-    description: 'A list of files, directories, and wildcard patterns to cache'
+-    required: true
+-  key:
+-    description: 'An explicit key for saving the cache'
+-    required: true
+-  provider:
+-    description: 'The cache provider to use'
+-    required: true
+-runs:
+-  using: 'composite'
+-  steps:
+-    - name: Save cache with WarpBuild
+-      if: ${{ inputs.provider == 'warp' }}
+-      uses: WarpBuilds/cache/save@v1
+-      with:
+-        path: ${{ inputs.path }}
+-        key: ${{ inputs.key }}
+-
+-    - name: Save cache with GitHub Actions
+-      if: ${{ inputs.provider == 'gha' }}
+-      uses: actions/cache/save@v5
+-      with:
+-        path: ${{ inputs.path }}
+-        key: ${{ inputs.key }}
+diff --git a/.github/actions/clear-files/action.yml b/.github/actions/clear-files/action.yml
+deleted file mode 100644
+index 0008f82..0000000
+--- a/.github/actions/clear-files/action.yml
++++ /dev/null
+@@ -1,12 +0,0 @@
+-name: 'Clear unnecessary files'
+-description: 'Clear out unnecessary files to make space on the VM'
+-runs:
+-  using: 'composite'
+-  steps:
+-    - name: Clear unnecessary files
+-      shell: bash
+-      env:
+-        DEBIAN_FRONTEND: noninteractive
+-      run: |
+-        set +o errexit
+-        sudo bash -c '(ionice -c 3 nice -n 19 rm -rf /usr/share/dotnet/ /usr/local/graalvm/ /usr/local/.ghcup/ /usr/local/share/powershell /usr/local/share/chromium /usr/local/lib/android /usr/local/lib/node_modules)&'
+diff --git a/.github/actions/configure-docker/action.yml b/.github/actions/configure-docker/action.yml
+deleted file mode 100644
+index 074b47c..0000000
+--- a/.github/actions/configure-docker/action.yml
++++ /dev/null
+@@ -1,56 +0,0 @@
+-name: 'Configure Docker'
+-description: 'Set up Docker build driver and configure build cache args'
+-inputs:
+-  provider:
+-    description: 'The cache provider to use'
+-    required: false
+-    default: 'gha'
+-runs:
+-  using: 'composite'
+-  steps:
+-    - name: Set up Docker Buildx for Warp cache
+-      if: ${{ inputs.provider == 'warp' }}
+-      uses: docker/setup-buildx-action@v4
+-      with:
+-        driver-opts: |
+-          network=host
+-
+-    - name: Set up Docker Buildx
+-      if: ${{ inputs.provider != 'warp' }}
+-      uses: docker/setup-buildx-action@v4
+-
+-    # This is required when using the gha cache backend with a manual docker buildx invocation.
+-    # Docker will check for variables $ACTIONS_CACHE_URL, $ACTIONS_RESULTS_URL and $ACTIONS_RUNTIME_TOKEN
+-    # which are set automatically when running on GitHub infra: https://docs.docker.com/build/cache/backends/gha/#synopsis
+-    - name: Expose actions cache variables
+-      uses: actions/github-script@v8
+-      with:
+-        script: |
+-          Object.keys(process.env).forEach(function (key) {
+-            if (key.startsWith('ACTIONS_')) {
+-              core.info(`Exporting ${key}`);
+-              core.exportVariable(key, process.env[key]);
+-            }
+-          });
+-
+-    - name: Construct docker build cache args
+-      shell: bash
+-      run: |
+-        cache_options="scope=${CONTAINER_NAME}"
+-        if [[ "${{ inputs.provider }}" == "warp" ]]; then
+-          cache_options="url=http://127.0.0.1:49160/,version=1,${cache_options}"
+-        fi
+-
+-        # Configure docker build cache backend
+-        # Always optimistically --cache‑from in case a cache blob exists
+-        args=(--cache-from "type=gha,${cache_options}")
+-
+-        # Only add --cache-to when pushing to the default branch.
+-        if [[ ${{ github.event_name }} == "push" && ${{ github.ref_name }} == ${{ github.event.repository.default_branch }} ]]; then
+-          args+=(--cache-to "type=gha,mode=max,ignore-error=true,${cache_options}")
+-        fi
+-
+-        # Always `--load` into docker images (needed when using the `docker-container` build driver).
+-        args+=(--load)
+-
+-        echo "DOCKER_BUILD_CACHE_ARG=${args[*]}" >> $GITHUB_ENV
+diff --git a/.github/actions/configure-environment/action.yml b/.github/actions/configure-environment/action.yml
+deleted file mode 100644
+index e2a26b7..0000000
+--- a/.github/actions/configure-environment/action.yml
++++ /dev/null
+@@ -1,27 +0,0 @@
+-name: 'Configure environment'
+-description: 'Configure CI, cache and container name environment variables'
+-runs:
+-  using: 'composite'
+-  steps:
+-    - name: Set CI and cache directories
+-      shell: bash
+-      run: |
+-        echo "BASE_ROOT_DIR=${{ runner.temp }}" >> "$GITHUB_ENV"
+-        echo "BASE_BUILD_DIR=${{ runner.temp }}/build" >> "$GITHUB_ENV"
+-        echo "CCACHE_DIR=${{ runner.temp }}/ccache_dir" >> $GITHUB_ENV
+-        echo "DEPENDS_DIR=${{ runner.temp }}/depends" >> "$GITHUB_ENV"
+-        echo "BASE_CACHE=${{ runner.temp }}/depends/built" >> $GITHUB_ENV
+-        echo "SOURCES_PATH=${{ runner.temp }}/depends/sources" >> $GITHUB_ENV
+-        echo "PREVIOUS_RELEASES_DIR=${{ runner.temp }}/previous_releases" >> $GITHUB_ENV
+-
+-    - name: Set cache hashes
+-      shell: bash
+-      run: |
+-        echo "DEPENDS_HASH=$(git ls-tree HEAD depends "$FILE_ENV" | sha256sum | cut -d' ' -f1)" >> $GITHUB_ENV
+-        echo "PREVIOUS_RELEASES_HASH=$(git ls-tree HEAD test/get_previous_releases.py | sha256sum | cut -d' ' -f1)" >> $GITHUB_ENV
+-
+-    - name: Get container name
+-      shell: bash
+-      run: |
+-        source $FILE_ENV
+-        echo "CONTAINER_NAME=$CONTAINER_NAME" >> "$GITHUB_ENV"
+diff --git a/.github/ci-test-each-commit-exec.py b/.github/ci-test-each-commit-exec.py
+deleted file mode 100755
+index aed1526..0000000
+--- a/.github/ci-test-each-commit-exec.py
++++ /dev/null
+@@ -1,71 +0,0 @@
+-#!/usr/bin/env python3
+-# Copyright (c) The Bitcoin Core developers
+-# Distributed under the MIT software license, see the accompanying
+-# file COPYING or https://opensource.org/license/mit/.
+-
+-import subprocess
+-import sys
+-import shlex
+-
+-
+-def run(cmd, **kwargs):
+-    print("+ " + shlex.join(cmd), flush=True)
+-    kwargs.setdefault("check", True)
+-    try:
+-        return subprocess.run(cmd, **kwargs)
+-    except Exception as e:
+-        sys.exit(str(e))
+-
+-
+-def main():
+-    print("Running tests on commit ...")
+-    run(["git", "log", "-1"])
+-
+-    num_procs = int(run(["nproc"], stdout=subprocess.PIPE).stdout)
+-    build_dir = "ci_build"
+-
+-    run([
+-        "cmake",
+-        "-B",
+-        build_dir,
+-        "-Werror=dev",
+-        # Use clang++, because it is a bit faster and uses less memory than g++
+-        "-DCMAKE_C_COMPILER=clang",
+-        "-DCMAKE_CXX_COMPILER=clang++",
+-        # Use mold, because it is faster than the default linker
+-        "-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=mold",
+-        # Use Debug build type for more debug checks, but enable optimizations
+-        "-DAPPEND_CXXFLAGS='-O3 -g2'",
+-        "-DAPPEND_CFLAGS='-O3 -g2'",
+-        "-DCMAKE_BUILD_TYPE=Debug",
+-        "-DCMAKE_COMPILE_WARNING_AS_ERROR=ON",
+-        "--preset=dev-mode",
+-        # Tolerate unused member functions in intermediate commits in a pull request
+-        "-DCMAKE_CXX_FLAGS=-Wno-error=unused-member-function",
+-    ])
+-
+-    if run(["cmake", "--build", build_dir, "-j", str(num_procs)], check=False).returncode != 0:
+-        print("Build failure. Verbose build follows.")
+-        run(["cmake", "--build", build_dir, "-j1", "--verbose"])
+-
+-    run([
+-        "ctest",
+-        "--output-on-failure",
+-        "--stop-on-failure",
+-        "--test-dir",
+-        build_dir,
+-        "-j",
+-        str(num_procs),
+-    ])
+-    run([
+-        sys.executable,
+-        f"./{build_dir}/test/functional/test_runner.py",
+-        "-j",
+-        str(num_procs * 2),
+-        "--failfast",
+-        "--combinedlogslen=99999999",
+-    ])
+-
+-
+-if __name__ == "__main__":
+-    main()
+diff --git a/.github/ci-windows-cross.py b/.github/ci-windows-cross.py
+deleted file mode 100755
+index af35009..0000000
+--- a/.github/ci-windows-cross.py
++++ /dev/null
+@@ -1,163 +0,0 @@
+-#!/usr/bin/env python3
+-# Copyright (c) The Bitcoin Core developers
+-# Distributed under the MIT software license, see the accompanying
+-# file COPYING or https://opensource.org/license/mit/.
+-
+-import argparse
+-import os
+-import shlex
+-import subprocess
+-import sys
+-from pathlib import Path
+-
+-sys.path.append(str(Path(__file__).resolve().parent.parent / "test"))
+-from download_utils import download_script_assets
+-
+-
+-def run(cmd, **kwargs):
+-    print("+ " + shlex.join(cmd), flush=True)
+-    kwargs.setdefault("check", True)
+-    try:
+-        return subprocess.run(cmd, **kwargs)
+-    except Exception as e:
+-        sys.exit(str(e))
+-
+-
+-def print_version():
+-    bitcoind = Path.cwd() / "bin" / "bitcoind.exe"
+-    run([str(bitcoind), "-version"])
+-
+-
+-def check_manifests():
+-    release_dir = Path.cwd() / "bin"
+-    manifest_path = release_dir / "bitcoind.manifest"
+-
+-    cmd_bitcoind_manifest = [
+-        "mt.exe",
+-        "-nologo",
+-        f"-inputresource:{release_dir / 'bitcoind.exe'}",
+-        f"-out:{manifest_path}",
+-    ]
+-    run(cmd_bitcoind_manifest)
+-    print(manifest_path.read_text())
+-
+-    skipped = {  # Skip as they currently do not have manifests
+-        "fuzz.exe",
+-        "bench_bitcoin.exe",
+-    }
+-    for entry in release_dir.iterdir():
+-        if entry.suffix.lower() != ".exe":
+-            continue
+-        if entry.name in skipped:
+-            print(f"Skipping {entry.name} (no manifest present)")
+-            continue
+-        print(f"Checking {entry.name}")
+-        run(["mt.exe", "-nologo", f"-inputresource:{entry}", "-validate_manifest"])
+-
+-
+-def prepare_tests():
+-    workspace = Path.cwd()
+-    config_path = workspace / "test" / "config.ini"
+-    rpcauth_path = workspace / "share" / "rpcauth" / "rpcauth.py"
+-    replacements = {
+-        "SRCDIR=": f"SRCDIR={workspace}",
+-        "BUILDDIR=": f"BUILDDIR={workspace}",
+-        "RPCAUTH=": f"RPCAUTH={rpcauth_path}",
+-    }
+-    lines = config_path.read_text().splitlines()
+-    for index, line in enumerate(lines):
+-        for prefix, new_value in replacements.items():
+-            if line.startswith(prefix):
+-                lines[index] = new_value
+-                break
+-    content = "\n".join(lines) + "\n"
+-    config_path.write_text(content)
+-    print(content)
+-    previous_releases_dir = Path(os.environ["PREVIOUS_RELEASES_DIR"])
+-    cmd_download_prev_rel = [
+-        sys.executable,
+-        str(workspace / "test" / "get_previous_releases.py"),
+-        "--target-dir",
+-        str(previous_releases_dir),
+-    ]
+-    run(cmd_download_prev_rel)
+-    run([sys.executable, "-m", "pip", "install", "pyzmq"])
+-
+-    dest = workspace / "unit_test_data"
+-    download_script_assets(dest)
+-
+-
+-def run_functional_tests():
+-    workspace = Path.cwd()
+-    num_procs = str(os.process_cpu_count())
+-    test_runner_cmd = [
+-        sys.executable,
+-        str(workspace / "test" / "functional" / "test_runner.py"),
+-        "--jobs",
+-        num_procs,
+-        "--quiet",
+-        f"--tmpdirprefix={workspace}",
+-        "--combinedlogslen=99999999",
+-        *shlex.split(os.environ.get("TEST_RUNNER_EXTRA", "").strip()),
+-        # feature_unsupported_utxo_db.py fails on Windows because of emojis in the test data directory.
+-        "--exclude",
+-        "feature_unsupported_utxo_db.py",
+-        # See https://github.com/bitcoin/bitcoin/issues/31409.
+-        "--exclude",
+-        "wallet_multiwallet.py",
+-    ]
+-    run(test_runner_cmd)
+-
+-    # Run feature_unsupported_utxo_db sequentially in ASCII-only tmp dir,
+-    # because it is excluded above due to lack of UTF-8 support in the
+-    # ancient release.
+-    cmd_feature_unsupported_db = [
+-        sys.executable,
+-        str(workspace / "test" / "functional" / "feature_unsupported_utxo_db.py"),
+-        "--previous-releases",
+-        "--tmpdir",
+-        str(Path(workspace) / "test_feature_unsupported_utxo_db"),
+-    ]
+-    run(cmd_feature_unsupported_db)
+-
+-
+-def run_unit_tests():
+-    workspace = Path.cwd()
+-    os.environ["DIR_UNIT_TEST_DATA"] = str(workspace / "unit_test_data")
+-    # Can't use ctest here like other jobs as we don't have a CMake build tree.
+-    commands = [
+-        ["./bin/test_bitcoin-qt.exe"],
+-        # Intentionally run sequentially here, to catch test case failures caused by dirty global state from prior test cases:
+-        ["./bin/test_bitcoin.exe", "-l", "test_suite"],
+-        ["./src/secp256k1/bin/exhaustive_tests.exe"],
+-        ["./src/secp256k1/bin/noverify_tests.exe"],
+-        ["./src/secp256k1/bin/tests.exe"],
+-        ["./src/univalue/object.exe"],
+-        ["./src/univalue/unitester.exe"],
+-    ]
+-    for cmd in commands:
+-        run(cmd)
+-
+-
+-def main():
+-    parser = argparse.ArgumentParser(description="Utility to run Windows CI steps.")
+-    steps = list(map(lambda f: f.__name__, [
+-        print_version,
+-        check_manifests,
+-        prepare_tests,
+-        run_unit_tests,
+-        run_functional_tests,
+-    ]))
+-    parser.add_argument("step", choices=steps, help="CI step to perform.")
+-    args = parser.parse_args()
+-
+-    os.environ.setdefault(
+-        "PREVIOUS_RELEASES_DIR",
+-        str(Path.cwd() / "previous_releases"),
+-    )
+-
+-    exec(f'{args.step}()')
+-
+-
+-if __name__ == "__main__":
+-    main()
+diff --git a/.github/ci-windows.py b/.github/ci-windows.py
+deleted file mode 100755
+index e21a7da..0000000
+--- a/.github/ci-windows.py
++++ /dev/null
+@@ -1,234 +0,0 @@
+-#!/usr/bin/env python3
+-# Copyright (c) The Bitcoin Core developers
+-# Distributed under the MIT software license, see the accompanying
+-# file COPYING or https://opensource.org/license/mit/.
+-
+-import argparse
+-import os
+-import shlex
+-import subprocess
+-import sys
+-import time
+-from pathlib import Path
+-
+-sys.path.append(str(Path(__file__).resolve().parent.parent / "test"))
+-from download_utils import download_script_assets
+-
+-
+-def run(cmd, **kwargs):
+-    print("+ " + shlex.join(cmd), flush=True)
+-    kwargs.setdefault("check", True)
+-    try:
+-        return subprocess.run(cmd, **kwargs)
+-    except Exception as e:
+-        sys.exit(str(e))
+-
+-
+-GENERATE_OPTIONS = {
+-    "standard": [
+-        "-DBUILD_BENCH=ON",
+-        "-DBUILD_KERNEL_LIB=ON",
+-        "-DBUILD_UTIL_CHAINSTATE=ON",
+-        "-DCMAKE_COMPILE_WARNING_AS_ERROR=ON",
+-    ],
+-    "fuzz": [
+-        "-DVCPKG_MANIFEST_NO_DEFAULT_FEATURES=ON",
+-        "-DVCPKG_MANIFEST_FEATURES=wallet",
+-        "-DBUILD_GUI=OFF",
+-        "-DWITH_ZMQ=OFF",
+-        "-DBUILD_FOR_FUZZING=ON",
+-        "-DCMAKE_COMPILE_WARNING_AS_ERROR=ON",
+-    ],
+-}
+-
+-
+-def github_import_vs_env(_ci_type):
+-    vswhere_path = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+-    installation_path = run(
+-        [str(vswhere_path), "-latest", "-property", "installationPath"],
+-        capture_output=True,
+-        text=True,
+-    ).stdout.strip()
+-    vsdevcmd = Path(installation_path) / "Common7" / "Tools" / "vsdevcmd.bat"
+-    comspec = os.environ["COMSPEC"]
+-    output = run(
+-        f'"{comspec}" /s /c ""{vsdevcmd}" -arch=x64 -no_logo && set"',
+-        capture_output=True,
+-        text=True,
+-    ).stdout
+-    github_env = os.environ["GITHUB_ENV"]
+-    with open(github_env, "a") as env_file:
+-        for line in output.splitlines():
+-            if "=" not in line:
+-                continue
+-            name, value = line.split("=", 1)
+-            env_file.write(f"{name}={value}\n")
+-
+-
+-def generate(ci_type):
+-    command = [
+-        "cmake",
+-        "-B",
+-        "build",
+-        "-Werror=dev",
+-        "--preset",
+-        "vs2026",
+-    ] + GENERATE_OPTIONS[ci_type]
+-    if run(command, check=False).returncode != 0:
+-        print("=== ⚠️ ===")
+-        print("Generate failure! Network issue? Retry once ...")
+-        time.sleep(12)
+-        print("=== ⚠️ ===")
+-        run(command)
+-
+-
+-def build(_ci_type):
+-    command = [
+-        "cmake",
+-        "--build",
+-        "build",
+-        "--config",
+-        "Release",
+-    ]
+-    if run(command + ["-j", str(os.process_cpu_count())], check=False).returncode != 0:
+-        print("Build failure. Verbose build follows.")
+-        run(command + ["-j1", "--verbose"])
+-
+-
+-def check_manifests(ci_type):
+-    if ci_type != "standard":
+-        print(f"Skipping manifest validation for '{ci_type}' ci type.")
+-        return
+-
+-    release_dir = Path.cwd() / "build" / "bin" / "Release"
+-    manifest_path = release_dir / "bitcoind.manifest"
+-    cmd_bitcoind_manifest = [
+-        "mt.exe",
+-        "-nologo",
+-        f"-inputresource:{release_dir / 'bitcoind.exe'}",
+-        f"-out:{manifest_path}",
+-    ]
+-    run(cmd_bitcoind_manifest)
+-    print(manifest_path.read_text())
+-
+-    skips = {  # Skip as they currently do not have manifests
+-        "fuzz.exe",
+-        "bench_bitcoin.exe",
+-        "test_bitcoin-qt.exe",
+-        "bitcoin-chainstate.exe",
+-    }
+-    for entry in release_dir.iterdir():
+-        if entry.suffix.lower() != ".exe":
+-            continue
+-        if entry.name in skips:
+-            print(f"Skipping {entry.name} (no manifest present)")
+-            continue
+-        print(f"Checking {entry.name}")
+-        cmd_check_manifest = [
+-            "mt.exe",
+-            "-nologo",
+-            f"-inputresource:{entry}",
+-            "-validate_manifest",
+-        ]
+-        run(cmd_check_manifest)
+-
+-
+-def prepare_tests(ci_type):
+-    workspace = Path.cwd()
+-    if ci_type == "standard":
+-        run([sys.executable, "-m", "pip", "install", "pyzmq"])
+-        dest = workspace / "unit_test_data"
+-        download_script_assets(dest)
+-    elif ci_type == "fuzz":
+-        repo_dir = str(workspace / "qa-assets")
+-        clone_cmd = [
+-            "git",
+-            "clone",
+-            "--depth=1",
+-            "https://github.com/bitcoin-core/qa-assets",
+-            repo_dir,
+-        ]
+-        run(clone_cmd)
+-        print("Using qa-assets repo from commit ...")
+-        run(["git", "-C", repo_dir, "log", "-1"])
+-
+-
+-def run_tests(ci_type):
+-    workspace = Path.cwd()
+-    build_dir = workspace / "build"
+-    num_procs = str(os.process_cpu_count())
+-    release_bin = build_dir / "bin" / "Release"
+-
+-    if ci_type == "standard":
+-        os.environ["DIR_UNIT_TEST_DATA"] = str(workspace / "unit_test_data")
+-        test_envs = {
+-            "BITCOIN_BIN": "bitcoin.exe",
+-            "BITCOIND": "bitcoind.exe",
+-            "BITCOINCLI": "bitcoin-cli.exe",
+-            "BITCOIN_BENCH": "bench_bitcoin.exe",
+-            "BITCOINTX": "bitcoin-tx.exe",
+-            "BITCOINUTIL": "bitcoin-util.exe",
+-            "BITCOINWALLET": "bitcoin-wallet.exe",
+-            "BITCOINCHAINSTATE": "bitcoin-chainstate.exe",
+-        }
+-        for var, exe in test_envs.items():
+-            os.environ[var] = str(release_bin / exe)
+-
+-        ctest_cmd = [
+-            "ctest",
+-            "--test-dir",
+-            str(build_dir),
+-            "--output-on-failure",
+-            "--stop-on-failure",
+-            "-j",
+-            num_procs,
+-            "--build-config",
+-            "Release",
+-        ]
+-        run(ctest_cmd)
+-
+-        test_cmd = [
+-            sys.executable,
+-            str(build_dir / "test" / "functional" / "test_runner.py"),
+-            "--jobs",
+-            num_procs,
+-            "--quiet",
+-            f"--tmpdirprefix={workspace}",
+-            "--combinedlogslen=99999999",
+-            *shlex.split(os.environ.get("TEST_RUNNER_EXTRA", "").strip()),
+-        ]
+-        run(test_cmd)
+-
+-    elif ci_type == "fuzz":
+-        os.environ["BITCOINFUZZ"] = str(release_bin / "fuzz.exe")
+-        fuzz_cmd = [
+-            sys.executable,
+-            str(build_dir / "test" / "fuzz" / "test_runner.py"),
+-            "--par",
+-            num_procs,
+-            "--loglevel",
+-            "DEBUG",
+-            str(workspace / "qa-assets" / "fuzz_corpora"),
+-        ]
+-        run(fuzz_cmd)
+-
+-
+-def main():
+-    parser = argparse.ArgumentParser(description="Utility to run Windows CI steps.")
+-    parser.add_argument("ci_type", choices=GENERATE_OPTIONS, help="CI type to run.")
+-    steps = list(map(lambda f: f.__name__, [
+-        github_import_vs_env,
+-        generate,
+-        build,
+-        check_manifests,
+-        prepare_tests,
+-        run_tests,
+-    ]))
+-    parser.add_argument("step", choices=steps, help="CI step to perform.")
+-    args = parser.parse_args()
+-
+-    exec(f'{args.step}("{args.ci_type}")')
+-
+-
+-if __name__ == "__main__":
+-    main()
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+deleted file mode 100644
+index cb259cd..0000000
+--- a/.github/workflows/ci.yml
++++ /dev/null
+@@ -1,592 +0,0 @@
+-# Copyright (c) 2023-present The Bitcoin Core developers
+-# Distributed under the MIT software license, see the accompanying
+-# file COPYING or https://opensource.org/license/mit.
+-
+-name: CI
+-on:
+-  # See: https://docs.github.com/en/actions/writing-workflows/choosing-when-your-workflow-runs/events-that-trigger-workflows#pull_request.
+-  pull_request:
+-  # See: https://docs.github.com/en/actions/writing-workflows/choosing-when-your-workflow-runs/events-that-trigger-workflows#push.
+-  push:
+-    branches:
+-      - '**'
+-    tags-ignore:
+-      - '**'
+-
+-concurrency:
+-  group: ${{ github.event_name != 'pull_request' && github.run_id || github.ref }}
+-  cancel-in-progress: true
+-
+-env:
+-  CI_FAILFAST_TEST_LEAVE_DANGLING: 1  # GHA does not care about dangling processes and setting this variable avoids killing the CI script itself on error
+-
+-defaults:
+-  run:
+-    # Enforce fail-fast behavior for all platforms.
+-    # See: https://docs.github.com/en/actions/writing-workflows/workflow-syntax-for-github-actions#exit-codes-and-error-action-preference
+-    shell: bash
+-
+-jobs:
+-  test-each-commit:
+-    name: 'test ancestor commits'
+-    runs-on: ${{ github.repository == 'bitcoin/bitcoin' && 'warp-ubuntu-latest-x64-8x' || 'ubuntu-latest' }}
+-    env:
+-      TEST_RUNNER_PORT_MIN: "14000"  # Use a larger port range to avoid colliding with other CI services.
+-    if: github.event_name == 'pull_request' && github.event.pull_request.commits != 1
+-    timeout-minutes: 360  # Use maximum time, see https://docs.github.com/en/actions/writing-workflows/workflow-syntax-for-github-actions#jobsjob_idtimeout-minutes.
+-    steps:
+-      - name: Determine fetch depth
+-        run: echo "FETCH_DEPTH=$((${{ github.event.pull_request.commits }} + 2))" >> "$GITHUB_ENV"
+-      - &ANNOTATION_PR_NUMBER
+-        name: Annotate with pull request number
+-        # This annotation is machine-readable and can be used to assign a check
+-        # run to its corresponding pull request. Running in all check runs is
+-        # required, because check re-runs discard the annotations of other
+-        # tasks in the test suite.
+-        run: |
+-          if [ "${{ github.event_name }}" = "pull_request" ]; then
+-            echo "::notice title=debug_pull_request_number_str::${{ github.event.number }}"
+-          fi
+-      - uses: actions/checkout@v6
+-        with:
+-          ref: ${{ github.event.pull_request.head.sha }}
+-          fetch-depth: ${{ env.FETCH_DEPTH }}
+-      - name: Determine commit range
+-        run: |
+-          # Checkout HEAD~ and find the test base commit.
+-          # Checkout HEAD~ because it would be wasteful to rerun
+-          # tests on the PR head commit that are already run
+-          # by other jobs.
+-          git checkout HEAD~
+-          # Moreover, pull requests that contain a merge commit
+-          # are generally draft pull requests that merge in other
+-          # pull requests, so only check the relevant commits
+-          # after the last merge commit. A merge commit could
+-          # also be a subtree merge commit, which may be
+-          # worthwhile to check. However, it is rare that the
+-          # subtree merge commit is not the top commit (which
+-          # would be skipped anyway by this task, because it is
+-          # run by all other tasks). Also, `git rebase --exec`
+-          # does not work on merge commits, so if this was
+-          # important to check, the logic would have to be
+-          # rewritten.
+-          #
+-          # Figure out test base commit by listing ancestors of
+-          # HEAD, excluding ancestors of the most recent merge
+-          # commit, ordering them from oldest to newest, and
+-          # taking the first one.
+-          #
+-          # In the command below, the ^@ suffix is used to refer
+-          # to all parents of the merge commit as described in:
+-          # https://git-scm.com/docs/git-rev-parse#_other_rev_parent_shorthand_notations
+-          # and the ^ prefix is used to exclude these parents
+-          # and all their ancestors from the rev-list output
+-          # as described in:
+-          # https://git-scm.com/docs/git-rev-list
+-          MERGE_BASE=$(git rev-list -n1 --merges HEAD)
+-          EXCLUDE_MERGE_BASE_ANCESTORS=
+-          # MERGE_BASE can be empty due to limited fetch-depth
+-          if test -n "$MERGE_BASE"; then
+-            EXCLUDE_MERGE_BASE_ANCESTORS=^${MERGE_BASE}^@
+-          fi
+-          echo "TEST_BASE=$(git rev-list -n${{ github.event.pull_request.commits }} --reverse HEAD $EXCLUDE_MERGE_BASE_ANCESTORS | head -1)" >> "$GITHUB_ENV"
+-      - run: |
+-          git fetch origin "${GITHUB_BASE_REF}"
+-          git config user.email "ci@example.com"
+-          git config user.name "CI"
+-      - run: |
+-          sudo apt-get update
+-          sudo apt-get install clang mold ccache build-essential cmake ninja-build pkgconf python3-zmq libevent-dev libboost-dev libsqlite3-dev systemtap-sdt-dev libzmq3-dev qt6-base-dev qt6-tools-dev qt6-l10n-tools libqrencode-dev capnproto libcapnp-dev -y
+-          sudo pip3 install --break-system-packages pycapnp
+-      - name: Compile and run tests
+-        run: |
+-          # Run tests on commits after the last merge commit and before the PR head commit
+-          git rebase --exec "git merge --no-commit origin/${GITHUB_BASE_REF} && python3 ./.github/ci-test-each-commit-exec.py && git reset --hard" ${{ env.TEST_BASE }}
+-
+-  macos-native-arm64:
+-    name: ${{ matrix.job-name }}
+-    # Use any image to support the xcode-select below, but hardcode version to avoid silent upgrades (and breaks).
+-    # See: https://github.com/actions/runner-images#available-images.
+-    runs-on: macos-15
+-
+-    # When a contributor maintains a fork of the repo, any pull request they make
+-    # to their own fork, or to the main repository, will trigger two CI runs:
+-    # one for the branch push and one for the pull request.
+-    # This can be avoided by setting SKIP_BRANCH_PUSH=true as a custom env variable
+-    # in Github repository settings.
+-    if: ${{ vars.SKIP_BRANCH_PUSH != 'true' || github.event_name == 'pull_request' }}
+-
+-    timeout-minutes: 120
+-
+-    strategy:
+-      fail-fast: false
+-      matrix:
+-        job-type: [standard, fuzz]
+-        include:
+-          - job-type: standard
+-            file-env: './ci/test/00_setup_env_mac_native.sh'
+-            job-name: 'macOS native'
+-          - job-type: fuzz
+-            file-env: './ci/test/00_setup_env_mac_native_fuzz.sh'
+-            job-name: 'macOS native, fuzz'
+-
+-    env:
+-      DANGER_RUN_CI_ON_HOST: 1
+-      BASE_ROOT_DIR: ${{ github.workspace }}/repo_archive
+-
+-    steps:
+-      - *ANNOTATION_PR_NUMBER
+-
+-      - &CHECKOUT
+-        name: Checkout
+-        uses: actions/checkout@v6
+-        with:
+-          # Ensure the latest merged pull request state is used, even on re-runs.
+-          ref: &CHECKOUT_REF_TMPL ${{ github.event_name == 'pull_request' && github.ref || '' }}
+-
+-      - name: Clang version
+-        run: |
+-          # Use the latest Xcode supported by the version of macOS denoted in
+-          # doc/release-notes-empty-template.md and providing at least the
+-          # minimum clang version denoted in doc/dependencies.md.
+-          # See: https://developer.apple.com/documentation/xcode-release-notes/xcode-16_2-release-notes
+-          sudo xcode-select --switch /Applications/Xcode_16.2.app
+-          clang --version
+-
+-      - name: Install Homebrew packages
+-        env:
+-          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+-        run: |
+-          # A workaround for "The `brew link` step did not complete successfully" error.
+-          brew install --quiet python@3 || brew link --overwrite python@3
+-          brew install --quiet coreutils ninja pkgconf ccache boost libevent zeromq qt@6 qrencode capnp
+-
+-      - name: Set Ccache directory
+-        run: echo "CCACHE_DIR=${RUNNER_TEMP}/ccache_dir" >> "$GITHUB_ENV"
+-
+-      - name: Restore Ccache cache
+-        id: ccache-cache
+-        uses: actions/cache/restore@v5
+-        with:
+-          path: ${{ env.CCACHE_DIR }}
+-          key: ${{ github.job }}-${{ matrix.job-type }}-ccache-${{ github.run_id }}
+-          restore-keys: ${{ github.job }}-${{ matrix.job-type }}-ccache-
+-
+-      - name: Create git archive
+-        run: |
+-          git log -1
+-          git archive --format=tar --prefix=repo_archive/ --output=repo.tar HEAD
+-          tar -xf repo.tar
+-
+-      - name: CI script
+-        run: |
+-          cd repo_archive
+-          ./ci/test_run_all.sh
+-        env:
+-          FILE_ENV: ${{ matrix.file-env }}
+-
+-      - name: Save Ccache cache
+-        uses: actions/cache/save@v5
+-        if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch && steps.ccache-cache.outputs.cache-hit != 'true'
+-        with:
+-          path: ${{ env.CCACHE_DIR }}
+-          # https://github.com/actions/cache/blob/main/tips-and-workarounds.md#update-a-cache
+-          key: ${{ github.job }}-${{ matrix.job-type }}-ccache-${{ github.run_id }}
+-
+-  windows-native-dll:
+-    name: ${{ matrix.job-name }}
+-    runs-on: windows-2025-vs2026
+-
+-    if: ${{ vars.SKIP_BRANCH_PUSH != 'true' || github.event_name == 'pull_request' }}
+-
+-    env:
+-      PYTHONUTF8: 1
+-      TEST_RUNNER_TIMEOUT_FACTOR: 40
+-
+-    strategy:
+-      fail-fast: false
+-      matrix:
+-        job-type: [standard, fuzz]
+-        include:
+-          - job-type: standard
+-            job-name: 'Windows native, VS'
+-          - job-type: fuzz
+-            job-name: 'Windows native, fuzz, VS'
+-
+-    steps:
+-      - *ANNOTATION_PR_NUMBER
+-
+-      - *CHECKOUT
+-
+-      - &IMPORT_VS_ENV
+-        name: Import Visual Studio env vars
+-        run: py -3 .github/ci-windows.py "standard" github_import_vs_env
+-
+-      - name: Get tool information
+-        run: |
+-          set -o errexit -o pipefail -o xtrace -o nounset
+-
+-          cmake -version | tee cmake_version
+-          echo '---'
+-          msbuild.exe -version | tee msbuild_version
+-          echo "${VCToolsVersion-}" | tee toolset_version
+-          py -3 --version
+-          bash --version
+-
+-      - name: Using vcpkg with MSBuild
+-        run: |
+-          echo "set(VCPKG_BUILD_TYPE release)" >> "${VCPKG_INSTALLATION_ROOT}/triplets/x64-windows.cmake"
+-          # Workaround for libevent, which requires CMake 3.1 but is incompatible with CMake >= 4.0.
+-          sed -i '1s/^/set(ENV{CMAKE_POLICY_VERSION_MINIMUM} 3.5)\n/' "${VCPKG_INSTALLATION_ROOT}/scripts/ports.cmake"
+-
+-      - name: Set VCPKG_ROOT
+-        run: |
+-          echo "VCPKG_ROOT=${VCPKG_INSTALLATION_ROOT}" >> "$GITHUB_ENV"
+-
+-      - name: Restore vcpkg tools cache
+-        id: vcpkg-tools-cache
+-        uses: actions/cache/restore@v5
+-        with:
+-          path: C:/vcpkg/downloads/tools
+-          key: ${{ github.job }}-vcpkg-tools-${{ github.run_id }}
+-          restore-keys: ${{ github.job }}-vcpkg-tools-
+-
+-      - name: Restore vcpkg binary cache
+-        uses: actions/cache/restore@v5
+-        id: vcpkg-binary-cache
+-        with:
+-          path: ~/AppData/Local/vcpkg/archives
+-          key: ${{ github.job }}-vcpkg-binary-${{ hashFiles('cmake_version', 'msbuild_version', 'toolset_version', 'vcpkg.json') }}
+-
+-      - name: Generate build system
+-        run: |
+-          py -3 .github/ci-windows.py ${{ matrix.job-type }} generate
+-
+-      - name: Save vcpkg binary cache
+-        uses: actions/cache/save@v5
+-        if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch && steps.vcpkg-binary-cache.outputs.cache-hit != 'true' && matrix.job-type == 'standard'
+-        with:
+-          path: ~/AppData/Local/vcpkg/archives
+-          key: ${{ github.job }}-vcpkg-binary-${{ hashFiles('cmake_version', 'msbuild_version', 'toolset_version', 'vcpkg.json') }}
+-
+-      - name: Save vcpkg tools cache
+-        uses: actions/cache/save@v5
+-        # Only save cache from one job as they share tools. If the matrix is expanded to jobs with unique tools, this may need amending.
+-        if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch && steps.vcpkg-tools-cache.outputs.cache-hit != 'true' && matrix.job-type == 'standard'
+-        with:
+-          path: C:/vcpkg/downloads/tools
+-          key: ${{ github.job }}-vcpkg-tools-${{ github.run_id }}
+-
+-      - name: Build
+-        run: |
+-          py -3 .github/ci-windows.py ${{ matrix.job-type }} build
+-
+-      - name: Check executable manifests
+-        run: |
+-          py -3 .github/ci-windows.py ${{ matrix.job-type }} check_manifests
+-
+-      - name: Prepare tests
+-        run: |
+-          py -3 .github/ci-windows.py ${{ matrix.job-type }} prepare_tests
+-
+-      - name: Run tests
+-        env:
+-          TEST_RUNNER_EXTRA: "--timeout-factor=${{ env.TEST_RUNNER_TIMEOUT_FACTOR }} ${{ case(github.event_name == 'pull_request', '', '--extended') }}"
+-        run: |
+-          py -3 .github/ci-windows.py ${{ matrix.job-type }} run_tests
+-
+-  record-frozen-commit:
+-    # Record frozen commit, so that the native tests on cross-builds can run on
+-    # the exact same commit id of the build.
+-    name: '[meta] record frozen commit'
+-    runs-on: ubuntu-slim
+-    outputs:
+-      commit: ${{ steps.record-commit.outputs.commit }}
+-    steps:
+-      - *ANNOTATION_PR_NUMBER
+-      - *CHECKOUT
+-      - name: Record commit
+-        id: record-commit
+-        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+-
+-  windows-cross:
+-    name: 'Windows-cross to x86_64, ${{ matrix.crt }}'
+-    needs: record-frozen-commit
+-    runs-on: ${{ github.repository == 'bitcoin/bitcoin' && 'warp-ubuntu-latest-x64-4x' || 'ubuntu-latest' }}
+-    if: ${{ vars.SKIP_BRANCH_PUSH != 'true' || github.event_name == 'pull_request' }}
+-
+-    strategy:
+-      fail-fast: false
+-      matrix:
+-        crt: [msvcrt, ucrt]
+-        include:
+-          - crt: msvcrt
+-            file-env: './ci/test/00_setup_env_win64_msvcrt.sh'
+-            artifact-name: 'x86_64-w64-mingw32-executables'
+-          - crt: ucrt
+-            file-env: './ci/test/00_setup_env_win64.sh'
+-            artifact-name: 'x86_64-w64-mingw32ucrt-executables'
+-
+-    env:
+-      FILE_ENV: ${{ matrix.file-env }}
+-      DANGER_CI_ON_HOST_FOLDERS: 1
+-
+-    steps:
+-      - *ANNOTATION_PR_NUMBER
+-
+-      - name: Checkout
+-        uses: actions/checkout@v6
+-        with:
+-          ref: ${{ needs.record-frozen-commit.outputs.commit }}
+-
+-      - name: Configure environment
+-        uses: ./.github/actions/configure-environment
+-
+-      - name: Restore caches
+-        id: restore-cache
+-        uses: ./.github/actions/cache/restore
+-        with:
+-          provider: ${{ github.repository == 'bitcoin/bitcoin' && 'warp' || 'gha' }}
+-
+-      - name: Configure Docker
+-        uses: ./.github/actions/configure-docker
+-        with:
+-          provider: ${{ github.repository == 'bitcoin/bitcoin' && 'warp' || 'gha' }}
+-
+-      - name: CI script
+-        run: ./ci/test_run_all.sh
+-
+-      - name: Save caches
+-        uses: ./.github/actions/cache/save
+-        with:
+-          provider: ${{ github.repository == 'bitcoin/bitcoin' && 'warp' || 'gha' }}
+-
+-      - name: Upload built executables
+-        uses: actions/upload-artifact@v7
+-        with:
+-          name: ${{ matrix.artifact-name }}-${{ github.run_id }}
+-          path: |
+-            ${{ env.BASE_BUILD_DIR }}/bin/*.dll
+-            ${{ env.BASE_BUILD_DIR }}/bin/*.exe
+-            ${{ env.BASE_BUILD_DIR }}/src/secp256k1/bin/*.exe
+-            ${{ env.BASE_BUILD_DIR }}/src/univalue/*.exe
+-            ${{ env.BASE_BUILD_DIR }}/test/config.ini
+-
+-  windows-native-test:
+-    name: 'Windows, ${{ matrix.crt }}, test cross-built'
+-    runs-on: windows-2022
+-    needs: [windows-cross, record-frozen-commit]
+-
+-    strategy:
+-      fail-fast: false
+-      matrix:
+-        crt: [msvcrt, ucrt]
+-        include:
+-          - crt: msvcrt
+-            artifact-name: 'x86_64-w64-mingw32-executables'
+-          - crt: ucrt
+-            artifact-name: 'x86_64-w64-mingw32ucrt-executables'
+-
+-    env:
+-      PYTHONUTF8: 1
+-      TEST_RUNNER_TIMEOUT_FACTOR: 40
+-
+-    steps:
+-      - *ANNOTATION_PR_NUMBER
+-
+-      - name: Checkout
+-        uses: actions/checkout@v6
+-        with:
+-          ref: ${{ needs.record-frozen-commit.outputs.commit }}
+-
+-      - name: Download built executables
+-        uses: actions/download-artifact@v8
+-        with:
+-          name: ${{ matrix.artifact-name }}-${{ github.run_id }}
+-
+-      - name: Run bitcoind.exe
+-        run: py -3 .github/ci-windows-cross.py print_version
+-
+-      - *IMPORT_VS_ENV
+-
+-      - name: Check executable manifests
+-        run: py -3 .github/ci-windows-cross.py check_manifests
+-
+-      - name: Prepare Windows test environment
+-        run: py -3 .github/ci-windows-cross.py prepare_tests
+-
+-      - name: Run unit tests
+-        run: py -3 .github/ci-windows-cross.py run_unit_tests
+-
+-      - name: Run functional tests
+-        env:
+-          TEST_RUNNER_EXTRA: "--timeout-factor=${{ env.TEST_RUNNER_TIMEOUT_FACTOR }} ${{ case(github.event_name == 'pull_request', '', '--extended') }}"
+-        run: |
+-          py -3 .github/ci-windows-cross.py run_functional_tests
+-
+-  ci-matrix:
+-    name: ${{ matrix.name }}
+-    runs-on: ${{ github.repository == 'bitcoin/bitcoin' && matrix.warp-runner || matrix.fallback-runner }}
+-    if: ${{ vars.SKIP_BRANCH_PUSH != 'true' || github.event_name == 'pull_request' }}
+-    timeout-minutes: ${{ matrix.timeout-minutes }}
+-
+-    env:
+-      DANGER_CI_ON_HOST_FOLDERS: 1
+-      FILE_ENV: ${{ matrix.file-env }}
+-
+-    strategy:
+-      fail-fast: false
+-      matrix:
+-        include:
+-          - name: 'iwyu'
+-            warp-runner: 'warp-ubuntu-latest-x64-8x'
+-            fallback-runner: 'ubuntu-latest'
+-            timeout-minutes: 120
+-            file-env: './ci/test/00_setup_env_native_iwyu.sh'
+-
+-          - name: '32 bit ARM'
+-            warp-runner: 'ubuntu-24.04-arm' # Warp's Arm runners don't support 32-bit mode currently
+-            fallback-runner: 'ubuntu-24.04-arm'
+-            timeout-minutes: 120
+-            file-env: './ci/test/00_setup_env_arm.sh'
+-            provider: 'gha'
+-
+-          - name: 'ASan + LSan + UBSan + integer'
+-            warp-runner: 'warp-ubuntu-2404-x64-8x' # has to match container in ci/test/00_setup_env_native_asan.sh for tracing tools
+-            fallback-runner: 'ubuntu-24.04'
+-            timeout-minutes: 120
+-            file-env: './ci/test/00_setup_env_native_asan.sh'
+-
+-          - name: 'macOS-cross to arm64'
+-            warp-runner: 'warp-ubuntu-latest-x64-4x'
+-            fallback-runner: 'ubuntu-latest'
+-            timeout-minutes: 120
+-            file-env: './ci/test/00_setup_env_mac_cross.sh'
+-
+-          - name: 'macOS-cross to x86_64'
+-            warp-runner: 'warp-ubuntu-latest-x64-4x'
+-            fallback-runner: 'ubuntu-latest'
+-            timeout-minutes: 120
+-            file-env: './ci/test/00_setup_env_mac_cross_intel.sh'
+-
+-          - name: 'No wallet'
+-            warp-runner: 'warp-ubuntu-latest-x64-4x'
+-            fallback-runner: 'ubuntu-latest'
+-            timeout-minutes: 120
+-            file-env: './ci/test/00_setup_env_native_nowallet.sh'
+-
+-          - name: 'i686, no IPC'
+-            warp-runner: 'warp-ubuntu-latest-x64-8x'
+-            fallback-runner: 'ubuntu-latest'
+-            timeout-minutes: 120
+-            file-env: './ci/test/00_setup_env_i686_no_ipc.sh'
+-
+-          - name: 'fuzzer,address,undefined,integer'
+-            warp-runner: 'warp-ubuntu-latest-x64-16x'
+-            fallback-runner: 'ubuntu-latest'
+-            timeout-minutes: 240
+-            file-env: './ci/test/00_setup_env_native_fuzz.sh'
+-
+-          - name: 'previous releases'
+-            warp-runner: 'warp-ubuntu-latest-x64-8x'
+-            fallback-runner: 'ubuntu-latest'
+-            timeout-minutes: 120
+-            file-env: './ci/test/00_setup_env_native_previous_releases.sh'
+-
+-          - name: 'Alpine (musl)'
+-            warp-runner: 'warp-ubuntu-latest-x64-8x'
+-            fallback-runner: 'ubuntu-latest'
+-            timeout-minutes: 120
+-            file-env: './ci/test/00_setup_env_native_alpine_musl.sh'
+-
+-          - name: 'tidy'
+-            warp-runner: 'warp-ubuntu-latest-x64-8x'
+-            fallback-runner: 'ubuntu-latest'
+-            timeout-minutes: 120
+-            file-env: './ci/test/00_setup_env_native_tidy.sh'
+-
+-          - name: 'TSan'
+-            warp-runner: 'warp-ubuntu-latest-x64-8x'
+-            fallback-runner: 'ubuntu-latest'
+-            timeout-minutes: 120
+-            file-env: './ci/test/00_setup_env_native_tsan.sh'
+-
+-          - name: 'MSan, fuzz'
+-            warp-runner: 'warp-ubuntu-latest-x64-8x'
+-            fallback-runner: 'ubuntu-latest'
+-            timeout-minutes: 150
+-            file-env: './ci/test/00_setup_env_native_fuzz_with_msan.sh'
+-
+-          - name: 'MSan'
+-            warp-runner: 'warp-ubuntu-latest-x64-16x'
+-            fallback-runner: 'ubuntu-latest'
+-            timeout-minutes: 120
+-            file-env: './ci/test/00_setup_env_native_msan.sh'
+-
+-    steps:
+-      - *ANNOTATION_PR_NUMBER
+-
+-      - *CHECKOUT
+-
+-      - name: Configure environment
+-        uses: ./.github/actions/configure-environment
+-
+-      - name: Restore caches
+-        id: restore-cache
+-        uses: ./.github/actions/cache/restore
+-        with:
+-          provider: ${{ matrix.provider || (github.repository == 'bitcoin/bitcoin' && 'warp' || 'gha') }}
+-
+-      - name: Configure Docker
+-        uses: ./.github/actions/configure-docker
+-        with:
+-          provider: ${{ matrix.provider || (github.repository == 'bitcoin/bitcoin' && 'warp' || 'gha') }}
+-
+-      - name: Clear unnecessary files
+-        if: ${{ github.repository != 'bitcoin/bitcoin' || matrix.provider == 'gha' }} # Only needed on GHA runners
+-        uses: ./.github/actions/clear-files
+-
+-      - name: Enable bpfcc script
+-        if: ${{ env.CONTAINER_NAME == 'ci_native_asan' }}
+-        # In the image build step, no external environment variables are available,
+-        # so any settings will need to be written to the settings env file:
+-        run: sed -i "s|\${INSTALL_BCC_TRACING_TOOLS}|true|g" ./ci/test/00_setup_env_native_asan.sh
+-
+-      - name: Set mmap_rnd_bits
+-        if: ${{ env.CONTAINER_NAME == 'ci_native_tsan' || env.CONTAINER_NAME == 'ci_native_msan' || env.CONTAINER_NAME == 'ci_native_fuzz_msan' }}
+-        # Prevents crashes due to high ASLR entropy
+-        run: sudo sysctl -w vm.mmap_rnd_bits=28
+-
+-      - name: CI script
+-        run: ./ci/test_run_all.sh
+-
+-      - name: Save caches
+-        uses: ./.github/actions/cache/save
+-        with:
+-          provider: ${{ matrix.provider || (github.repository == 'bitcoin/bitcoin' && 'warp' || 'gha') }}
+-
+-  lint:
+-    name: 'lint'
+-    runs-on: ${{ github.repository == 'bitcoin/bitcoin' && 'warp-ubuntu-latest-x64-2x' || 'ubuntu-latest' }}
+-    if: ${{ vars.SKIP_BRANCH_PUSH != 'true' || github.event_name == 'pull_request' }}
+-    timeout-minutes: 20
+-    env:
+-      CONTAINER_NAME: "bitcoin-linter"
+-    steps:
+-      - *ANNOTATION_PR_NUMBER
+-
+-      - name: Checkout
+-        uses: actions/checkout@v6
+-        with:
+-          ref: *CHECKOUT_REF_TMPL
+-          fetch-depth: 0
+-
+-      - name: Configure Docker
+-        uses: ./.github/actions/configure-docker
+-        with:
+-          provider: ${{ github.repository == 'bitcoin/bitcoin' && 'warp' || 'gha' }}
+-
+-      - name: CI script
+-        run: |
+-          git worktree add ../lint-worktree HEAD
+-          ../lint-worktree/ci/lint.py
+-- 
+2.43.0
+

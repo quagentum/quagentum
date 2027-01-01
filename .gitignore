@@ -1,0 +1,16 @@
+build*/
+ccache*/
+results/
+__pycache__/
+*.pyc
+node_modules/
+.image-archive
+# made by builds and tests (never committed)
+lib/
+dist/
+.repro/
+run*/
+upstream/
+electrs-cargo/
+electrs-target/
+electrs-bin/

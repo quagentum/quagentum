@@ -1,0 +1,19 @@
+# macOS(x86_64·arm64) 교차 빌드 이미지 — 비트코인 코어 depends/README.md «For macOS cross compilation» 방식(clang·lld·llvm + Apple SDK)
+# 결과물은 build-mac-<arch>/ 에만 쓴다. Apple SDK 는 이미지에 넣지 않는다(재배포 금지) — 빌드 때 읽기 전용으로 붙인다.
+#
+# 재현 가능한 빌드: docker/Dockerfile.win 과 같은 방식으로 고정한다(digest 베이스 + snapshot.ubuntu.com 고정 시각 + 잠금 파일 대조).
+FROM ubuntu@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
+ENV DEBIAN_FRONTEND=noninteractive
+ARG SNAPSHOT=20261220T070000Z
+# apt: 1단계 ca-certificates 만 https 인증서 검사 없이(저장소 서명·해시 검사는 그대로) → 2단계 TLS·유효기간 검사를 켜고 나머지(Dockerfile.release 주석 참고)
+RUN printf '%s\n' "Types: deb" "URIs: https://snapshot.ubuntu.com/ubuntu/$SNAPSHOT" "Suites: noble noble-updates noble-security" \
+      "Components: main universe" "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg" > /etc/apt/sources.list.d/ubuntu.sources \
+ && B='-o Acquire::https::Verify-Peer=false' \
+ && apt-get $B update && apt-get $B install -y --no-install-recommends ca-certificates \
+ && apt-get update && apt-get install -y --no-install-recommends \
+      build-essential cmake ninja-build pkgconf python3 curl ca-certificates git make patch bison xz-utils bzip2 \
+      clang lld llvm zip ccache \
+ && apt-get clean && find /var/lib/apt/lists -type f -delete
+ENV CCACHE_DIR=/ccache CCACHE_MAXSIZE=2G
+# llvm-strip·llvm-objdump·ld64.lld 는 우분투에서 /usr/lib/llvm-18/bin 에만 있다(depends darwin.mk 가 command -v 로 찾는다)
+ENV PATH=/usr/lib/llvm-18/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

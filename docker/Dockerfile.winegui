@@ -1,0 +1,8 @@
+# Windows 화면 지갑(bitcoin-qt.exe) 시험 — Wine + 가상 화면(Xvfb). tests/run_gui.sh --wine 이 쓴다.
+# 화면 조작·캡처 도구는 리눅스 화면 시험(Dockerfile.gui)과 같다: xdotool · ImageMagick(import).
+FROM ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    wine64 wine xvfb xdotool imagemagick fonts-dejavu-core python3 binutils ca-certificates procps \
+ && rm -rf /var/lib/apt/lists/*
+ENV WINEDEBUG=-all

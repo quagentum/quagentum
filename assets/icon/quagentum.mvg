@@ -1,0 +1,9 @@
+viewbox 0 0 1024 1024
+fill #0f2a3d roundrectangle 32,32 992,992 200,200
+fill none stroke #e8f1f5 stroke-width 84 circle 500,490 800,490
+stroke #36c2a8 stroke-width 96 stroke-linecap round line 700,690 850,850
+stroke none fill #36c2a8
+circle 400,390 440,390 circle 500,390 540,390 circle 600,390 640,390
+circle 400,490 440,490 circle 600,490 640,490
+circle 400,590 440,590 circle 500,590 540,590 circle 600,590 640,590
+fill #e8f1f5 circle 500,490 552,490

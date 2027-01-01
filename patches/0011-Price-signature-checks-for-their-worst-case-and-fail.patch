@@ -1,0 +1,236 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Thu, 17 Dec 2026 05:19:48 +0000
+Subject: [PATCH 11/46] Price signature checks for their worst case, and fail
+ without the flags PQ_REQUIRED builds on
+
+Schnorr 700, ML-DSA 1000, SLH-DSA 7500. An attacker could combine SLH-DSA,
+Schnorr and hashing, with signatures chosen to be slow to verify, into a block
+that took 1.2 s to check. The same attack now takes 0.87 s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/coinlab-pq.cpp             | 33 ++++++++++++++++++++++++---------
+ src/consensus/params.h         |  2 +-
+ src/script/interpreter.cpp     |  3 ++-
+ src/script/pqsig.cpp           |  6 ++++--
+ src/script/script.h            |  5 +++--
+ src/test/p2mr_pq_tests.cpp     | 23 +++++++++++++++++------
+ src/test/transaction_tests.cpp |  5 ++++-
+ 7 files changed, 55 insertions(+), 22 deletions(-)
+
+diff --git a/src/coinlab-pq.cpp b/src/coinlab-pq.cpp
+index bd33e3c..22868c1 100644
+--- a/src/coinlab-pq.cpp
++++ b/src/coinlab-pq.cpp
+@@ -11,27 +11,38 @@
+ 
+ #include <script/pqsig.h>
+ #include <support/allocators/secure.h>
++#include <support/cleanse.h>
+ #include <util/strencodings.h>
+ 
++#include <algorithm>
+ #include <iostream>
+-#include <sstream>
+ #include <string>
++#include <string_view>
++#include <utility>
+ #include <vector>
+ 
+ using Bytes = std::vector<unsigned char>;
+ 
++/** Request arguments, which include secret seeds. Wiped when the request is done. */
++struct Args : std::vector<Bytes> {
++    ~Args() { for (Bytes& b : *this) memory_cleanse(b.data(), b.size()); }
++};
++
+ static bool Handle(const std::string& line, std::string& out)
+ {
+-    std::istringstream in{line};
+-    std::vector<std::string> w;
+-    for (std::string s; in >> s;) w.push_back(s);
++    std::vector<std::string_view> w; // views, so that there is no second copy to wipe
++    for (std::string_view rest{line}; !rest.empty();) {
++        const size_t end{std::min(rest.find(' '), rest.size())};
++        if (end > 0) w.push_back(rest.substr(0, end));
++        rest.remove_prefix(std::min(end + 1, rest.size()));
++    }
+     if (w.size() < 3 || (w[1] != "ml" && w[1] != "slh")) return false;
+     const PQScheme scheme{w[1] == "ml" ? PQScheme::MLDSA44 : PQScheme::SLHDSA_SHA2_128S};
+-    std::vector<Bytes> a;
++    Args a;
+     for (size_t i = 2; i < w.size(); ++i) {
+-        const auto v{TryParseHex<unsigned char>(w[i])};
++        auto v{TryParseHex<unsigned char>(w[i])};
+         if (!v) return false;
+-        a.push_back(*v);
++        a.push_back(std::move(*v));
+     }
+     if (w[0] == "verify" && a.size() == 3) {
+         out = PQVerify(scheme, a[2], a[1], a[0]) ? "1" : "0";
+@@ -52,8 +63,12 @@ static bool Handle(const std::string& line, std::string& out)
+ 
+ int main()
+ {
+-    for (std::string line, out; std::getline(std::cin, line);) {
+-        if (!Handle(line, out)) {
++    std::string line, out;
++    line.reserve(1 << 16); // growing would leave copies behind
++    while (std::getline(std::cin, line)) {
++        const bool ok{Handle(line, out)};
++        memory_cleanse(line.data(), line.size());
++        if (!ok) {
+             std::cout << "error" << std::endl;
+             return 1;
+         }
+diff --git a/src/consensus/params.h b/src/consensus/params.h
+index a2d9a91..0d8e094 100644
+--- a/src/consensus/params.h
++++ b/src/consensus/params.h
+@@ -101,7 +101,7 @@ struct Params {
+     int64_t nAsertAnchorTime{0};
+     uint32_t nAsertAnchorBits{0};
+ 
+-    /** Post-quantum chain: only P2MR outputs (and empty OP_RETURN data), and every spend
++    /** Post-quantum chain: only P2MR outputs (and OP_RETURN data outputs of value 0), and every spend
+      *  needs a valid ML-DSA or SLH-DSA signature. */
+     bool fPostQuantum{false};
+ 
+diff --git a/src/script/interpreter.cpp b/src/script/interpreter.cpp
+index 738fb93..9601754 100644
+--- a/src/script/interpreter.cpp
++++ b/src/script/interpreter.cpp
+@@ -2230,7 +2230,8 @@ bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, const C
+     if (flags & SCRIPT_VERIFY_PQ_REQUIRED) {
+         int version;
+         std::vector<unsigned char> program;
+-        if (!scriptPubKey.IsWitnessProgram(version, program) || version != 2 || program.size() != WITNESS_V2_P2MR_SIZE) {
++        // Without the flags it builds on no signature would be checked, so they are required too.
++        if (!(flags & SCRIPT_VERIFY_WITNESS) || !(flags & SCRIPT_VERIFY_P2MR) || !(flags & SCRIPT_VERIFY_P2MR_PQSIG) || !scriptPubKey.IsWitnessProgram(version, program) || version != 2 || program.size() != WITNESS_V2_P2MR_SIZE) {
+             return set_error(serror, SCRIPT_ERR_PQ_REQUIRED);
+         }
+     }
+diff --git a/src/script/pqsig.cpp b/src/script/pqsig.cpp
+index ec6f332..33caaf5 100644
+--- a/src/script/pqsig.cpp
++++ b/src/script/pqsig.cpp
+@@ -12,9 +12,11 @@
+ #include <cassert>
+ 
+ namespace {
++// The last number is the validation weight. SLH-DSA is priced for its slowest signatures: a signer
++// can choose one that takes about 1.5 times the usual time. A leaf with one check still fits.
+ constexpr PQSchemeInfo SCHEMES[] = {
+-    {PQScheme::MLDSA44, "ML-DSA-44", 1312, 2560, 32, 2420, 150},
+-    {PQScheme::SLHDSA_SHA2_128S, "SLH-DSA-SHA2-128s", 32, 64, 48, 7856, 1100},
++    {PQScheme::MLDSA44, "ML-DSA-44", 1312, 2560, 32, 2420, 1000},
++    {PQScheme::SLHDSA_SHA2_128S, "SLH-DSA-SHA2-128s", 32, 64, 48, 7856, 7500},
+ };
+ static_assert(MLDSA_PUBLICKEYBYTES(44) == 1312 && MLDSA_SECRETKEYBYTES(44) == 2560 && MLDSA_BYTES(44) == 2420);
+ static_assert(MAX_PQ_SCRIPT_ELEMENT_SIZE > 7856 + 1);
+diff --git a/src/script/script.h b/src/script/script.h
+index dd9cdd1..2209240 100644
+--- a/src/script/script.h
++++ b/src/script/script.h
+@@ -61,8 +61,9 @@ static constexpr unsigned int ANNEX_TAG = 0x50;
+ static constexpr int64_t VALIDATION_WEIGHT_PER_SIGOP_PASSED{50};
+ 
+ // The same for a Schnorr signature when SCRIPT_VERIFY_PQ_REQUIRED is set. With 50, a block could
+-// hold 80,000 checks (more than 4 seconds on one core).
+-static constexpr int64_t VALIDATION_WEIGHT_PER_SCHNORR_PQ_CHAIN{500};
++// hold 80,000 checks (more than 4 seconds on one core). The weights of the post-quantum checks
++// (pqsig.cpp) are close to the witness bytes they bring, so that little is left over for these.
++static constexpr int64_t VALIDATION_WEIGHT_PER_SCHNORR_PQ_CHAIN{700};
+ 
+ // How much weight budget is added to the witness size (Tapscript only, see BIP 342).
+ static constexpr int64_t VALIDATION_WEIGHT_OFFSET{50};
+diff --git a/src/test/p2mr_pq_tests.cpp b/src/test/p2mr_pq_tests.cpp
+index fe17a83..38a3930 100644
+--- a/src/test/p2mr_pq_tests.cpp
++++ b/src/test/p2mr_pq_tests.cpp
+@@ -196,7 +196,7 @@ BOOST_AUTO_TEST_CASE(pq_signature_is_required)
+     check(CScript() << OP_TRUE, [](const auto&) { return Stack{}; }, SCRIPT_ERR_OK, SCRIPT_ERR_PQ_REQUIRED);
+     check(CScript() << ecpk << OP_CHECKSIG, [&](const auto& sp) { return Stack{schnorr(sp)}; }, SCRIPT_ERR_OK, SCRIPT_ERR_TAPSCRIPT_VALIDATION_WEIGHT);
+     // The same with enough witness bytes to pay for the Schnorr check.
+-    check(CScript() << OP_DROP << ecpk << OP_CHECKSIG, [&](const auto& sp) { return Stack{schnorr(sp), Bytes(500, 1)}; }, SCRIPT_ERR_OK, SCRIPT_ERR_PQ_REQUIRED);
++    check(CScript() << OP_2DROP << ecpk << OP_CHECKSIG, [&](const auto& sp) { return Stack{schnorr(sp), Bytes(400, 1), Bytes(400, 1)}; }, SCRIPT_ERR_OK, SCRIPT_ERR_PQ_REQUIRED);
+     check(CScript() << static_cast<opcodetype>(0xd6), [](const auto&) { return Stack{}; }, SCRIPT_ERR_OK, SCRIPT_ERR_PQ_REQUIRED);
+     // An empty or unexecuted check does not count, and OP_SUCCESSx next to one does not help.
+     check(CScript() << ml.pk << OP_CHECKMLSIG << OP_NOT, [](const auto&) { return Stack{{}}; }, SCRIPT_ERR_OK, SCRIPT_ERR_PQ_REQUIRED);
+@@ -221,6 +221,17 @@ BOOST_AUTO_TEST_CASE(pq_signature_is_required)
+         BOOST_CHECK_EQUAL(sp.Run(PQ_FLAGS), SCRIPT_ERR_OK);
+         BOOST_CHECK_EQUAL(sp.Run(strict), SCRIPT_ERR_PQ_REQUIRED);
+     }
++    // The flag must not pass anything when the flags it builds on are missing.
++    {
++        P2MRSpend sp(everyday);
++        sp.SetStack({ml_sig(sp), schnorr(sp)});
++        BOOST_CHECK_EQUAL(sp.Run(strict), SCRIPT_ERR_OK);
++        for (const script_verify_flags missing : {script_verify_flags{SCRIPT_VERIFY_WITNESS}, script_verify_flags{SCRIPT_VERIFY_P2MR}, script_verify_flags{SCRIPT_VERIFY_P2MR_PQSIG}}) {
++            BOOST_CHECK_EQUAL(sp.Run(strict & ~missing), SCRIPT_ERR_PQ_REQUIRED);
++        }
++        sp.SetStack({});
++        BOOST_CHECK_EQUAL(sp.Run(strict & ~script_verify_flags{SCRIPT_VERIFY_P2MR}), SCRIPT_ERR_PQ_REQUIRED);
++    }
+     // Every other output type.
+     for (const CScript& spk : {CScript() << OP_TRUE, CScript() << OP_1 << ecpk, CScript() << OP_0 << Bytes(20, 1), CScript() << OP_3 << Bytes(32, 1), CScript() << OP_2 << Bytes(31, 1)}) {
+         P2MRSpend sp(CScript() << OP_TRUE);
+@@ -384,7 +395,7 @@ BOOST_AUTO_TEST_CASE(encoding_strictness_negative_vectors)
+     }
+ }
+ 
+-// Limits that only the post-quantum chain has: 201 opcodes per script and 500 weight per Schnorr signature.
++// Limits that only the post-quantum chain has: 201 opcodes per script and 700 weight per Schnorr signature.
+ BOOST_AUTO_TEST_CASE(pq_chain_script_cost_limits)
+ {
+     const script_verify_flags chain{PQ_FLAGS | SCRIPT_VERIFY_PQ_REQUIRED};
+@@ -404,7 +415,7 @@ BOOST_AUTO_TEST_CASE(pq_chain_script_cost_limits)
+         }
+     }
+     const CKey ec{GenerateRandomKey()};
+-    for (const int n : {7, 8}) {
++    for (const int n : {4, 5}) {
+         CScript leaf;
+         leaf << ToByteVector(XOnlyPubKey{ec.GetPubKey()});
+         for (int i = 0; i < n; ++i) leaf << OP_2DUP << OP_CHECKSIGVERIFY;
+@@ -414,9 +425,9 @@ BOOST_AUTO_TEST_CASE(pq_chain_script_cost_limits)
+         BOOST_REQUIRE(ec.SignSchnorr(P2MRSighash(sp.s, leaf, SIGHASH_DEFAULT, 0), ssig, nullptr, uint256{}));
+         sp.SetStack({key.Sign(sp.Sighash(PQScheme::MLDSA44)), ssig});
+         const int64_t budget = GetSerializeSize(sp.s.tx.vin[0].scriptWitness.stack) + VALIDATION_WEIGHT_OFFSET;
+-        BOOST_REQUIRE_EQUAL(budget >= n * 500 + 150, n == 7);
++        BOOST_REQUIRE_EQUAL(budget >= n * 700 + 1000, n == 4);
+         BOOST_CHECK_EQUAL(sp.Run(), SCRIPT_ERR_OK);
+-        BOOST_CHECK_EQUAL(sp.Run(chain), n == 7 ? SCRIPT_ERR_OK : SCRIPT_ERR_TAPSCRIPT_VALIDATION_WEIGHT);
++        BOOST_CHECK_EQUAL(sp.Run(chain), n == 4 ? SCRIPT_ERR_OK : SCRIPT_ERR_TAPSCRIPT_VALIDATION_WEIGHT);
+     }
+ }
+ 
+@@ -671,7 +682,7 @@ BOOST_AUTO_TEST_CASE(p2mr_pq_worstcase_bench)
+         BOOST_TEST_MESSAGE(strprintf("BENCH pq-chain %s worst_block_s=%.3f", name, input_s * 4'000'000.0 / wit));
+     };
+     chain_cost("one ML-DSA signature", CScript(), 0, {}, CScript());
+-    chain_cost("Schnorr x7", CScript() << OP_2DUP << OP_CHECKSIGVERIFY, 7, {ToByteVector(xpk)}, CScript() << OP_2DROP);
++    chain_cost("Schnorr x4", CScript() << OP_2DUP << OP_CHECKSIGVERIFY, 4, {ToByteVector(xpk)}, CScript() << OP_2DROP);
+     for (const auto& [name, ops] : LOOPS) {
+         CScript loop;
+         for (const opcodetype op : ops) loop << op;
+diff --git a/src/test/transaction_tests.cpp b/src/test/transaction_tests.cpp
+index e34b011..ac8fc36 100644
+--- a/src/test/transaction_tests.cpp
++++ b/src/test/transaction_tests.cpp
+@@ -93,7 +93,10 @@ bool CheckTxScripts(const CTransaction& tx, const std::map<COutPoint, CScript>&
+     // reason, so the rest of the test runs without it.
+     if (flags & SCRIPT_VERIFY_PQ_REQUIRED) {
+         for (unsigned int i = 0; i < tx.vin.size(); ++i) {
+-            BOOST_CHECK(!VerifyScript(tx.vin[i].scriptSig, map_prevout_scriptPubKeys.at(tx.vin[i].prevout), &tx.vin[i].scriptWitness, flags, TransactionSignatureChecker(&tx, i, 0, txdata, MissingDataBehavior::ASSERT_FAIL)));
++            ScriptError pq_err{SCRIPT_ERR_OK};
++            BOOST_CHECK(!VerifyScript(tx.vin[i].scriptSig, map_prevout_scriptPubKeys.at(tx.vin[i].prevout), &tx.vin[i].scriptWitness, flags, TransactionSignatureChecker(&tx, i, 0, txdata, MissingDataBehavior::ASSERT_FAIL), &pq_err));
++            // Only the check of scriptSig comes earlier.
++            BOOST_CHECK_MESSAGE(pq_err == SCRIPT_ERR_PQ_REQUIRED || pq_err == SCRIPT_ERR_SIG_PUSHONLY, strTest << ": " << ScriptErrorString(pq_err));
+         }
+         flags &= ~SCRIPT_VERIFY_PQ_REQUIRED;
+     }
+-- 
+2.43.0
+

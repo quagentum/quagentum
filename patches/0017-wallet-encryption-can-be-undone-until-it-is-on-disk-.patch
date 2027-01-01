@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Thu, 17 Dec 2026 13:36:43 +0000
+Subject: [PATCH 17/46] wallet: encryption can be undone until it is on disk;
+ exports always import back; combinepsbt believes the chain, not the first
+ file
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/psbt.cpp               | 21 +++++++++++++++++++++
+ src/rpc/rawtransaction.cpp | 20 ++++++++++++++++++++
+ src/wallet/pqspkm.cpp      | 14 ++++++++++----
+ src/wallet/pqspkm.h        |  3 ++-
+ src/wallet/rpc/pq.cpp      |  4 ++--
+ src/wallet/wallet.cpp      | 11 ++++++++---
+ 6 files changed, 63 insertions(+), 10 deletions(-)
+
+diff --git a/src/psbt.cpp b/src/psbt.cpp
+index 966bb00..c7d5313 100644
+--- a/src/psbt.cpp
++++ b/src/psbt.cpp
+@@ -61,6 +61,27 @@ static void ResolveP2MR(PartiallySignedTransaction& merged, const PartiallySigne
+                 }
+             }
+         }
++        // A sighash field that no valid signature agrees with would make all of them useless.
++        if (input.sighash_type && input.sighash_type != SIGHASH_DEFAULT) {
++            bool agrees{false}, is_default{false};
++            for (const auto& [_, script] : input.m_p2mr_leaves) {
++                const auto leaf{ParseP2MRLeaf(script)};
++                if (!leaf) continue;
++                const uint256 leaf_hash{ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, script)};
++                for (const auto& check : leaf->checks) {
++                    const auto look{[&](const auto& sigs, const auto& key) {
++                        const auto it{sigs.find(key)};
++                        if (it == sigs.end() || !CheckP2MRSignature(checker, check, leaf_hash, it->second)) return;
++                        // All schemes have signatures of even size, and one more byte if the type is not the default.
++                        if (it->second.size() % 2 == 0) is_default = true;
++                        else if (it->second.back() == *input.sighash_type) agrees = true;
++                    }};
++                    if (check.scheme) look(input.m_pq_sigs, std::make_pair(check.pubkey, leaf_hash));
++                    else look(input.m_tap_script_sigs, std::make_pair(XOnlyPubKey{check.pubkey}, leaf_hash));
++                }
++            }
++            if (is_default && !agrees) input.sighash_type.reset();
++        }
+         if (PSBTInputSigned(input) && !PSBTInputSignedAndVerified(merged, i, &txdata)) {
+             input.final_script_sig = theirs.final_script_sig;
+             input.final_script_witness = theirs.final_script_witness;
+diff --git a/src/rpc/rawtransaction.cpp b/src/rpc/rawtransaction.cpp
+index 6dd7eb1..41bdb3d 100644
+--- a/src/rpc/rawtransaction.cpp
++++ b/src/rpc/rawtransaction.cpp
+@@ -1590,6 +1590,26 @@ static RPCHelpMan combinepsbt()
+         psbtxs.push_back(psbtx);
+     }
+ 
++    // What an input spends is a fact, not something to merge. Believe our own chain, and where it does not know,
++    // do not choose between two claims: signatures are checked against this, so a wrong one discards good signatures.
++    std::map<COutPoint, Coin> coins;
++    for (const auto& psbtx : psbtxs) {
++        for (const CTxIn& in : psbtx.tx->vin) coins[in.prevout];
++    }
++    FindCoins(EnsureAnyNodeContext(request.context), coins);
++    std::map<COutPoint, CTxOut> claims;
++    for (auto& psbtx : psbtxs) {
++        for (unsigned int i = 0; i < psbtx.tx->vin.size(); ++i) {
++            CTxOut& utxo{psbtx.inputs.at(i).witness_utxo};
++            if (utxo.IsNull()) continue;
++            const COutPoint& prevout{psbtx.tx->vin[i].prevout};
++            if (const Coin& coin{coins.at(prevout)}; !coin.out.IsNull()) utxo = coin.out;
++            if (claims.try_emplace(prevout, utxo).first->second != utxo) {
++                throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("The PSBTs disagree about the output that input %d spends, and this node does not know it", i));
++            }
++        }
++    }
++
+     PartiallySignedTransaction merged_psbt;
+     if (!CombinePSBTs(merged_psbt, psbtxs)) {
+         throw JSONRPCError(RPC_INVALID_PARAMETER, "PSBTs not compatible (different transactions)");
+diff --git a/src/wallet/pqspkm.cpp b/src/wallet/pqspkm.cpp
+index 5f80214..d20d011 100644
+--- a/src/wallet/pqspkm.cpp
++++ b/src/wallet/pqspkm.cpp
+@@ -390,10 +390,16 @@ bool PqScriptPubKeyMan::Encrypt(const CKeyingMaterial& master_key, WalletBatch*
+ {
+     LOCK(cs_pq);
+     if (!m_crypted_seed.empty() || m_seed.empty()) return false;
+-    if (!EncryptSecret(master_key, m_seed, m_id, m_crypted_seed)) return false;
+-    if (!batch->WriteCryptedPQSeed(m_id, m_crypted_seed)) return false;
+-    m_seed.clear();
+-    m_seed.shrink_to_fit();
++    std::vector<unsigned char> crypted;
++    if (!EncryptSecret(master_key, m_seed, m_id, crypted)) return false;
++    if (!batch->WriteCryptedPQSeed(m_id, crypted)) return false;
++    // Nothing changes here before it is on disk, so that a full disk can be survived.
++    batch->RegisterTxnListener({.on_commit = [this, crypted = std::move(crypted)] {
++        LOCK(cs_pq);
++        m_crypted_seed = crypted;
++        m_seed.clear();
++        m_seed.shrink_to_fit();
++    }, .on_abort = {}});
+     return true;
+ }
+ 
+diff --git a/src/wallet/pqspkm.h b/src/wallet/pqspkm.h
+index 8a4b492..7340337 100644
+--- a/src/wallet/pqspkm.h
++++ b/src/wallet/pqspkm.h
+@@ -69,7 +69,7 @@ public:
+     };
+     static constexpr size_t SEED_SIZE{32};
+     /** Highest index. Far more than can be used, and no sum with a pool size overflows. */
+-    static constexpr uint32_t MAX_INDEX{0x3fffffff};
++    static constexpr uint32_t MAX_INDEX{10'000'000};
+     /** How far beyond the last known escrow key to look for one. The block chain does not show which were handed out. */
+     static constexpr uint32_t PARTY_SEARCH{10'000};
+     /** Escrow keys left out after a restore, because they may have been handed out after the counters were noted down. */
+@@ -104,6 +104,7 @@ public:
+     util::Result<CTxDestination> GetNewDestination(OutputType type) override;
+     bool IsMine(const CScript& script) const override;
+     bool CheckDecryptionKey(const CKeyingMaterial& master_key) override;
++    /** Takes effect when the transaction of the batch is committed. */
+     bool Encrypt(const CKeyingMaterial& master_key, WalletBatch* batch) override;
+     util::Result<CTxDestination> GetReservedDestination(OutputType type, bool internal, int64_t& index) override;
+     void ReturnDestination(int64_t index, bool internal, const CTxDestination& addr) override;
+diff --git a/src/wallet/rpc/pq.cpp b/src/wallet/rpc/pq.cpp
+index 9bd5918..85519e6 100644
+--- a/src/wallet/rpc/pq.cpp
++++ b/src/wallet/rpc/pq.cpp
+@@ -123,11 +123,11 @@ RPCHelpMan importpqseed()
+                 if (numbers.size() != next.size()) throw JSONRPCError(RPC_INVALID_PARAMETER, "next must have three numbers");
+                 for (size_t i{0}; i < next.size(); ++i) {
+                     const int64_t number{numbers[i].getInt<int64_t>()};
+-                    if (number < 0 || number > 1'000'000) throw JSONRPCError(RPC_INVALID_PARAMETER, "The numbers in next must be between 0 and 1000000");
++                    if (number < 0 || number > PqScriptPubKeyMan::MAX_INDEX) throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("The numbers in next must be between 0 and %d", PqScriptPubKeyMan::MAX_INDEX));
+                     next[i] = number;
+                 }
+             }
+-            next[PqScriptPubKeyMan::PARTY] += PqScriptPubKeyMan::PARTY_RESTORE_GAP;
++            next[PqScriptPubKeyMan::PARTY] = std::min(next[PqScriptPubKeyMan::PARTY] + PqScriptPubKeyMan::PARTY_RESTORE_GAP, PqScriptPubKeyMan::MAX_INDEX);
+             {
+                 LOCK(wallet->cs_wallet);
+                 if (!Params().GetConsensus().fPostQuantum) throw JSONRPCError(RPC_WALLET_ERROR, "This is not a post-quantum chain");
+diff --git a/src/wallet/wallet.cpp b/src/wallet/wallet.cpp
+index 6190089..622d78f 100644
+--- a/src/wallet/wallet.cpp
++++ b/src/wallet/wallet.cpp
+@@ -853,17 +853,21 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
+             encrypted_batch = nullptr;
+             return false;
+         }
+-        // Nothing is encrypted in memory yet, so this can still be undone.
+-        if (!encrypted_batch->WriteMasterKey(nMasterKeyMaxID, master_key) || !encrypted_batch->WriteRewriteNeeded(true)) {
++        const auto undo{[&]() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) {
+             encrypted_batch->TxnAbort();
+             delete encrypted_batch;
+             mapMasterKeys.erase(nMasterKeyMaxID--);
+             return false;
+-        }
++        }};
++        // Nothing is encrypted in memory yet, so this can still be undone.
++        if (!encrypted_batch->WriteMasterKey(nMasterKeyMaxID, master_key) || !encrypted_batch->WriteRewriteNeeded(true)) return undo();
++        // A post-quantum key manager changes nothing in memory before the commit.
++        const bool can_undo{std::ranges::all_of(m_spk_managers, [](const auto& entry) { return dynamic_cast<const PqScriptPubKeyMan*>(entry.second.get()) != nullptr; })};
+ 
+         for (const auto& spk_man_pair : m_spk_managers) {
+             auto spk_man = spk_man_pair.second.get();
+             if (!spk_man->Encrypt(plain_master_key, encrypted_batch)) {
++                if (can_undo) return undo();
+                 encrypted_batch->TxnAbort();
+                 delete encrypted_batch;
+                 encrypted_batch = nullptr;
+@@ -874,6 +878,7 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
+         }
+ 
+         if (!encrypted_batch->TxnCommit()) {
++            if (can_undo) return undo();
+             delete encrypted_batch;
+             encrypted_batch = nullptr;
+             // We now have keys encrypted in memory, but not on disk...
+-- 
+2.43.0
+

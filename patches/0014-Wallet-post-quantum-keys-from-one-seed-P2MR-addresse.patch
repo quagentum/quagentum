@@ -1,0 +1,2900 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Thu, 17 Dec 2026 10:34:53 +0000
+Subject: [PATCH 14/46] Wallet: post-quantum keys from one seed, P2MR
+ addresses, escrow descriptors, PSBT signing
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/CMakeLists.txt                  |   1 +
+ src/bitcoind.cpp                    |   4 +
+ src/coinlab-pq.cpp                  |  46 ++-
+ src/init.cpp                        |   1 +
+ src/key_io.cpp                      |  14 +-
+ src/psbt.cpp                        |  23 +-
+ src/psbt.h                          |  38 +++
+ src/rpc/client.cpp                  |   1 +
+ src/rpc/rawtransaction.cpp          |  40 +++
+ src/script/descriptor.cpp           |  52 +++
+ src/script/p2mr.cpp                 | 253 ++++++++++++++
+ src/script/p2mr.h                   |  95 ++++++
+ src/script/sign.cpp                 | 104 +++++-
+ src/script/sign.h                   |   7 +-
+ src/script/signingprovider.cpp      |  32 ++
+ src/script/signingprovider.h        |  13 +
+ src/wallet/CMakeLists.txt           |   2 +
+ src/wallet/feebumper.cpp            |   3 +-
+ src/wallet/init.cpp                 |   4 +
+ src/wallet/pqspkm.cpp               | 509 ++++++++++++++++++++++++++++
+ src/wallet/pqspkm.h                 | 148 ++++++++
+ src/wallet/rpc/backup.cpp           |   7 +
+ src/wallet/rpc/pq.cpp               | 130 +++++++
+ src/wallet/rpc/wallet.cpp           |  15 +-
+ src/wallet/scriptpubkeyman.h        |   3 +
+ src/wallet/test/CMakeLists.txt      |   1 +
+ src/wallet/test/pq_wallet_tests.cpp | 251 ++++++++++++++
+ src/wallet/wallet.cpp               |  80 ++++-
+ src/wallet/wallet.h                 |   8 +
+ src/wallet/walletdb.cpp             |  94 +++++
+ src/wallet/walletdb.h               |  13 +
+ 31 files changed, 1962 insertions(+), 30 deletions(-)
+ create mode 100644 src/script/p2mr.cpp
+ create mode 100644 src/script/p2mr.h
+ create mode 100644 src/wallet/pqspkm.cpp
+ create mode 100644 src/wallet/pqspkm.h
+ create mode 100644 src/wallet/rpc/pq.cpp
+ create mode 100644 src/wallet/test/pq_wallet_tests.cpp
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 9cbe49b..67a2c21 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -136,6 +136,7 @@ add_library(bitcoin_common STATIC EXCLUDE_FROM_ALL
+   scheduler.cpp
+   script/descriptor.cpp
+   script/miniscript.cpp
++  script/p2mr.cpp
+   script/parsing.cpp
+   script/sign.cpp
+   script/signingprovider.cpp
+diff --git a/src/bitcoind.cpp b/src/bitcoind.cpp
+index 323e757..5d5aeb6 100644
+--- a/src/bitcoind.cpp
++++ b/src/bitcoind.cpp
+@@ -189,6 +189,10 @@ static bool AppInit(NodeContext& node)
+             // InitError will have been called with detailed error, which ends up on console
+             return false;
+         }
++        // Started without naming a chain, this program would otherwise join Bitcoin.
++        if (!Params().GetConsensus().fPostQuantum && !args.GetBoolArg("-allowupstreamchains", false)) {
++            return InitError(strprintf(_("No post-quantum chain selected (the current one is \"%s\"). Choose one, for example with -chain=lab."), Params().GetChainTypeString()));
++        }
+         if (!AppInitParameterInteraction(args)) {
+             // InitError will have been called with detailed error, which ends up on console
+             return false;
+diff --git a/src/coinlab-pq.cpp b/src/coinlab-pq.cpp
+index 372d85d..0f00065 100644
+--- a/src/coinlab-pq.cpp
++++ b/src/coinlab-pq.cpp
+@@ -14,7 +14,11 @@
+ #include <support/cleanse.h>
+ #include <util/strencodings.h>
+ 
++#include <unistd.h>
++
+ #include <algorithm>
++#include <cerrno>
++#include <cstddef>
+ #include <iostream>
+ #include <string>
+ #include <string_view>
+@@ -62,27 +66,49 @@ static bool Handle(std::string_view line, std::string& out)
+ }
+ 
+ /** Longest request. The largest one, an SLH-DSA verification, is about 16,000 characters. */
+-static constexpr std::streamsize MAX_LINE{1 << 16};
++static constexpr size_t MAX_LINE{1 << 16};
++
++using SecureBuffer = std::vector<char, secure_allocator<char>>;
++
++/** Read one line into buf, without the newline, straight from the descriptor: the buffer inside std::cin
++ *  would keep a copy of the seeds. Returns false at the end of the input, on an error, or if the line
++ *  is too long; only the first of these leaves failed unset. */
++static bool ReadLine(SecureBuffer& buf, size_t& len, bool& failed)
++{
++    len = 0;
++    while (true) {
++        char c;
++        const ssize_t n{read(STDIN_FILENO, &c, 1)};
++        if (n < 0 && errno == EINTR) continue;
++        if (n <= 0) {
++            failed = n < 0;
++            return !failed && len > 0; // a last line may have no newline
++        }
++        if (c == '\n') return true;
++        if (len == buf.size()) {
++            failed = true;
++            return false;
++        }
++        buf[len++] = c;
++    }
++}
+ 
+ int main()
+ {
+-    // A fixed buffer: a string that grows would leave copies of the seeds behind. The buffer inside
+-    // std::cin is not wiped, so this tool is for tests, not for keys that hold value.
+-    std::vector<char, secure_allocator<char>> line(MAX_LINE);
++    SecureBuffer line(MAX_LINE);
+     std::string out;
+-    while (std::cin.getline(line.data(), line.size())) {
+-        // gcount() includes the newline, except on a last line that has none.
+-        const size_t len(std::cin.gcount() - (std::cin.eof() ? 0 : 1));
++    size_t len;
++    bool failed{false};
++    while (ReadLine(line, len, failed)) {
+         const bool ok{Handle({line.data(), len}, out)}; // a NUL in the line is not hex: an error
+-        memory_cleanse(line.data(), line.size());
++        memory_cleanse(line.data(), len);
+         if (!ok) {
+             std::cout << "error" << std::endl;
+             return 1;
+         }
+         std::cout << out << std::endl;
+     }
+-    // getline also fails, without reaching the end, when a line is too long.
+-    if (!std::cin.eof()) {
++    if (failed) {
+         std::cout << "error" << std::endl;
+         return 1;
+     }
+diff --git a/src/init.cpp b/src/init.cpp
+index 939b5cd..47bf8a9 100644
+--- a/src/init.cpp
++++ b/src/init.cpp
+@@ -641,6 +641,7 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
+     argsman.AddArg("-checkblocks=<n>", strprintf("How many blocks to check at startup (default: %u, 0 = all)", DEFAULT_CHECKBLOCKS), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+     argsman.AddArg("-checklevel=<n>", strprintf("How thorough the block verification of -checkblocks is: %s (0-4, default: %u)", Join(CHECKLEVEL_DOC, ", "), DEFAULT_CHECKLEVEL), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+     argsman.AddArg("-checkblockindex", strprintf("Do a consistency check for the block tree, chainstate, and other validation data structures every <n> operations. Use 0 to disable. (default: %u, regtest: %u)", defaultChainParams->DefaultConsistencyChecks(), regtestChainParams->DefaultConsistencyChecks()), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
++    argsman.AddArg("-allowupstreamchains", "Allow the chains of Bitcoin Core, for tests (default: 0)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+     argsman.AddArg("-checkaddrman=<n>", strprintf("Run addrman consistency checks every <n> operations. Use 0 to disable. (default: %u)", DEFAULT_ADDRMAN_CONSISTENCY_CHECKS), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+     argsman.AddArg("-checkmempool=<n>", strprintf("Run mempool consistency checks every <n> transactions. Use 0 to disable. (default: %u, regtest: %u)", defaultChainParams->DefaultConsistencyChecks(), regtestChainParams->DefaultConsistencyChecks()), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+     // Checkpoints were removed. We keep `-checkpoints` as a hidden arg to display a more user friendly error when set.
+diff --git a/src/key_io.cpp b/src/key_io.cpp
+index 3726d22..6dc32ee 100644
+--- a/src/key_io.cpp
++++ b/src/key_io.cpp
+@@ -7,6 +7,7 @@
+ #include <base58.h>
+ #include <bech32.h>
+ #include <script/interpreter.h>
++#include <script/p2mr.h>
+ #include <script/solver.h>
+ #include <tinyformat.h>
+ #include <util/strencodings.h>
+@@ -81,7 +82,7 @@ public:
+     std::string operator()(const PubKeyDestination& pk) const { return {}; }
+ };
+ 
+-CTxDestination DecodeDestination(const std::string& str, const CChainParams& params, std::string& error_str, std::vector<int>* error_locations)
++CTxDestination DecodeAnyDestination(const std::string& str, const CChainParams& params, std::string& error_str, std::vector<int>* error_locations)
+ {
+     std::vector<unsigned char> data;
+     uint160 hash;
+@@ -208,6 +209,17 @@ CTxDestination DecodeDestination(const std::string& str, const CChainParams& par
+     if (error_locations) *error_locations = std::move(res.second);
+     return CNoDestination();
+ }
++
++/** A post-quantum chain has one kind of address. Coins sent to any other could never be in a valid block. */
++CTxDestination DecodeDestination(const std::string& str, const CChainParams& params, std::string& error_str, std::vector<int>* error_locations)
++{
++    CTxDestination dest{DecodeAnyDestination(str, params, error_str, error_locations)};
++    if (params.GetConsensus().fPostQuantum && IsValidDestination(dest) && !GetP2MRRoot(GetScriptForDestination(dest))) {
++        error_str = "Not a post-quantum address. This chain only accepts witness version 2 (P2MR) addresses";
++        return CNoDestination();
++    }
++    return dest;
++}
+ } // namespace
+ 
+ CKey DecodeSecret(const std::string& str)
+diff --git a/src/psbt.cpp b/src/psbt.cpp
+index 4ee5f5b..668ba1b 100644
+--- a/src/psbt.cpp
++++ b/src/psbt.cpp
+@@ -133,6 +133,8 @@ void PSBTInput::FillSignatureData(SignatureData& sigdata) const
+     for (const auto& [leaf_script, control_block] : m_tap_scripts) {
+         sigdata.tr_spenddata.scripts.emplace(leaf_script, control_block);
+     }
++    sigdata.p2mr_leaves.insert(m_p2mr_leaves.begin(), m_p2mr_leaves.end());
++    sigdata.pq_sigs.insert(m_pq_sigs.begin(), m_pq_sigs.end());
+     for (const auto& [pubkey, leaf_origin] : m_tap_bip32_paths) {
+         sigdata.taproot_misc_pubkeys.emplace(pubkey, leaf_origin);
+         sigdata.tap_pubkeys.emplace(Hash160(pubkey), pubkey);
+@@ -189,7 +191,7 @@ void PSBTInput::FromSignatureData(const SignatureData& sigdata)
+         m_tap_key_sig = sigdata.taproot_key_path_sig;
+     }
+     for (const auto& [pubkey_leaf, sig] : sigdata.taproot_script_sigs) {
+-        m_tap_script_sigs.emplace(pubkey_leaf, sig);
++        m_tap_script_sigs.insert_or_assign(pubkey_leaf, sig);
+     }
+     if (!sigdata.tr_spenddata.internal_key.IsNull()) {
+         m_tap_internal_key = sigdata.tr_spenddata.internal_key;
+@@ -200,6 +202,8 @@ void PSBTInput::FromSignatureData(const SignatureData& sigdata)
+     for (const auto& [leaf_script, control_block] : sigdata.tr_spenddata.scripts) {
+         m_tap_scripts.emplace(leaf_script, control_block);
+     }
++    m_p2mr_leaves.insert(sigdata.p2mr_leaves.begin(), sigdata.p2mr_leaves.end());
++    for (const auto& [pubkey_leaf, sig] : sigdata.pq_sigs) m_pq_sigs.insert_or_assign(pubkey_leaf, sig);
+     for (const auto& [pubkey, leaf_origin] : sigdata.taproot_misc_pubkeys) {
+         m_tap_bip32_paths.emplace(pubkey, leaf_origin);
+     }
+@@ -228,6 +232,8 @@ void PSBTInput::Merge(const PSBTInput& input)
+     unknown.insert(input.unknown.begin(), input.unknown.end());
+     m_tap_script_sigs.insert(input.m_tap_script_sigs.begin(), input.m_tap_script_sigs.end());
+     m_tap_scripts.insert(input.m_tap_scripts.begin(), input.m_tap_scripts.end());
++    m_p2mr_leaves.insert(input.m_p2mr_leaves.begin(), input.m_p2mr_leaves.end());
++    m_pq_sigs.insert(input.m_pq_sigs.begin(), input.m_pq_sigs.end());
+     m_tap_bip32_paths.insert(input.m_tap_bip32_paths.begin(), input.m_tap_bip32_paths.end());
+ 
+     if (redeem_script.empty() && !input.redeem_script.empty()) redeem_script = input.redeem_script;
+@@ -345,9 +351,9 @@ bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned
+     }
+ 
+     if (txdata) {
+-        return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, STANDARD_SCRIPT_VERIFY_FLAGS, MutableTransactionSignatureChecker{&(*psbt.tx), input_index, utxo.nValue, *txdata, MissingDataBehavior::FAIL});
++        return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, GetWalletVerifyFlags(utxo.scriptPubKey), MutableTransactionSignatureChecker{&(*psbt.tx), input_index, utxo.nValue, *txdata, MissingDataBehavior::FAIL});
+     } else {
+-        return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, STANDARD_SCRIPT_VERIFY_FLAGS, MutableTransactionSignatureChecker{&(*psbt.tx), input_index, utxo.nValue, MissingDataBehavior::FAIL});
++        return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, GetWalletVerifyFlags(utxo.scriptPubKey), MutableTransactionSignatureChecker{&(*psbt.tx), input_index, utxo.nValue, MissingDataBehavior::FAIL});
+     }
+ }
+ 
+@@ -442,7 +448,8 @@ PSBTError SignPSBTInput(const SigningProvider& provider, PartiallySignedTransact
+     // If only the parameter is provided, use it and add it to the PSBT if it is other than SIGHASH_DEFAULT
+     // for all input types, and not SIGHASH_ALL for non-taproot input types.
+     // If neither are provided, use SIGHASH_DEFAULT if it is taproot, and SIGHASH_ALL for everything else.
+-    if (!sighash) sighash = utxo.scriptPubKey.IsPayToTaproot() ? SIGHASH_DEFAULT : SIGHASH_ALL;
++    const bool bip341_sighash{utxo.scriptPubKey.IsPayToTaproot() || GetP2MRRoot(utxo.scriptPubKey)};
++    if (!sighash) sighash = bip341_sighash ? SIGHASH_DEFAULT : SIGHASH_ALL;
+     Assert(sighash.has_value());
+     // For user safety, the desired sighash must be provided if the PSBT wants something other than the default set in the previous line.
+     if (input.sighash_type && input.sighash_type != sighash) {
+@@ -451,7 +458,7 @@ PSBTError SignPSBTInput(const SigningProvider& provider, PartiallySignedTransact
+     // Set the PSBT sighash field when sighash is not DEFAULT or ALL
+     // DEFAULT is allowed for non-taproot inputs since DEFAULT may be passed for them (e.g. the psbt being signed also has taproot inputs)
+     // Note that signing already aliases DEFAULT to ALL for non-taproot inputs.
+-    if (utxo.scriptPubKey.IsPayToTaproot() ? sighash != SIGHASH_DEFAULT :
++    if (bip341_sighash ? sighash != SIGHASH_DEFAULT :
+                                             (sighash != SIGHASH_DEFAULT && sighash != SIGHASH_ALL)) {
+         input.sighash_type = sighash;
+     }
+@@ -464,6 +471,9 @@ PSBTError SignPSBTInput(const SigningProvider& provider, PartiallySignedTransact
+         for (const auto& [_, sig] : input.m_tap_script_sigs) {
+             if (sig.size() != 64) return PSBTError::SIGHASH_MISMATCH;
+         }
++        for (const auto& [_, sig] : input.m_pq_sigs) {
++            if (sig.size() % 2) return PSBTError::SIGHASH_MISMATCH; // all schemes have signatures of even size
++        }
+     } else {
+         if (!input.m_tap_key_sig.empty() && (input.m_tap_key_sig.size() != 65 || input.m_tap_key_sig.back() != *sighash)) {
+             return PSBTError::SIGHASH_MISMATCH;
+@@ -471,6 +481,9 @@ PSBTError SignPSBTInput(const SigningProvider& provider, PartiallySignedTransact
+         for (const auto& [_, sig] : input.m_tap_script_sigs) {
+             if (sig.size() != 65 || sig.back() != *sighash) return PSBTError::SIGHASH_MISMATCH;
+         }
++        for (const auto& [_, sig] : input.m_pq_sigs) {
++            if (sig.size() % 2 == 0 || sig.back() != *sighash) return PSBTError::SIGHASH_MISMATCH;
++        }
+         for (const auto& [_, sig] : input.partial_sigs) {
+             if (sig.second.back() != *sighash) return PSBTError::SIGHASH_MISMATCH;
+         }
+diff --git a/src/psbt.h b/src/psbt.h
+index 7fe9967..75c3ac8 100644
+--- a/src/psbt.h
++++ b/src/psbt.h
+@@ -68,6 +68,13 @@ static constexpr uint8_t PSBT_OUT_TAP_BIP32_DERIVATION = 0x07;
+ static constexpr uint8_t PSBT_OUT_MUSIG2_PARTICIPANT_PUBKEYS = 0x08;
+ static constexpr uint8_t PSBT_OUT_PROPRIETARY = 0xFC;
+ 
++// Proprietary input fields for P2MR (BIP-360 has no PSBT fields yet).
++//   leaf:      {identifier}{0x00}{control block}             -> {leaf script}
++//   signature: {identifier}{0x01}{leaf hash}{public key}     -> {signature}
++static const std::vector<unsigned char> PSBT_QGTM_IDENTIFIER{'q', 'g', 't', 'm'};
++static constexpr uint64_t PSBT_QGTM_IN_LEAF = 0x00;
++static constexpr uint64_t PSBT_QGTM_IN_SIG = 0x01;
++
+ // The separator is 0x00. Reading this in means that the unserializer can interpret it
+ // as a 0 length key which indicates that this is the separator. The separator has no value.
+ static constexpr uint8_t PSBT_SEPARATOR = 0x00;
+@@ -281,6 +288,11 @@ struct PSBTInput
+     XOnlyPubKey m_tap_internal_key;
+     uint256 m_tap_merkle_root;
+ 
++    // P2MR (post-quantum) fields, stored as proprietary fields of PSBT_QGTM_IDENTIFIER
++    P2MRLeaves m_p2mr_leaves;
++    // Key is the public key and the script leaf hash
++    std::map<std::pair<std::vector<unsigned char>, uint256>, std::vector<unsigned char>> m_pq_sigs;
++
+     // MuSig2 fields
+     std::map<CPubKey, std::vector<CPubKey>> m_musig2_participants;
+     // Key is the aggregate pubkey and the script leaf hash, value is a map of participant pubkey to pubnonce
+@@ -386,6 +398,17 @@ struct PSBTInput
+                 }
+             }
+ 
++            // Write P2MR leaf scripts and post-quantum signatures
++            for (const auto& [script, control] : m_p2mr_leaves) {
++                SerializeToVector(s, PSBT_IN_PROPRIETARY, PSBT_QGTM_IDENTIFIER, CompactSizeWriter(PSBT_QGTM_IN_LEAF), std::span{control});
++                s << script;
++            }
++            for (const auto& [pubkey_leaf, sig] : m_pq_sigs) {
++                const auto& [pubkey, leaf_hash] = pubkey_leaf;
++                SerializeToVector(s, PSBT_IN_PROPRIETARY, PSBT_QGTM_IDENTIFIER, CompactSizeWriter(PSBT_QGTM_IN_SIG), leaf_hash, std::span{pubkey});
++                s << sig;
++            }
++
+             // Write taproot bip32 keypaths
+             for (const auto& [xonly, leaf_origin] : m_tap_bip32_paths) {
+                 const auto& [leaf_hashes, origin] = leaf_origin;
+@@ -842,6 +865,21 @@ struct PSBTInput
+                     this_prop.subtype = ReadCompactSize(skey);
+                     this_prop.key = key;
+ 
++                    if (this_prop.identifier == PSBT_QGTM_IDENTIFIER && (this_prop.subtype == PSBT_QGTM_IN_LEAF || this_prop.subtype == PSBT_QGTM_IN_SIG)) {
++                        if (!key_lookup.emplace(key).second) throw std::ios_base::failure("Duplicate Key, P2MR field already provided");
++                        std::vector<unsigned char> value;
++                        s >> value;
++                        uint256 leaf_hash;
++                        if (this_prop.subtype == PSBT_QGTM_IN_SIG) skey >> leaf_hash;
++                        std::vector<unsigned char> rest(skey.size());
++                        skey.read(MakeWritableByteSpan(rest));
++                        if (this_prop.subtype == PSBT_QGTM_IN_LEAF) {
++                            m_p2mr_leaves.emplace(std::move(value), std::move(rest));
++                        } else {
++                            m_pq_sigs.emplace(std::make_pair(std::move(rest), leaf_hash), std::move(value));
++                        }
++                        break;
++                    }
+                     if (m_proprietary.contains(this_prop)) {
+                         throw std::ios_base::failure("Duplicate Key, proprietary key already found");
+                     }
+diff --git a/src/rpc/client.cpp b/src/rpc/client.cpp
+index 8422af1..0c16bf5 100644
+--- a/src/rpc/client.cpp
++++ b/src/rpc/client.cpp
+@@ -290,6 +290,7 @@ static const CRPCConvertParam vRPCConvertParams[] =
+     { "importmempool", 1, "use_current_time" },
+     { "importmempool", 1, "apply_unbroadcast_set" },
+     { "importdescriptors", 0, "requests" },
++    { "importpqseed", 1, "timestamp" },
+     { "listdescriptors", 0, "private" },
+     { "verifychain", 0, "checklevel" },
+     { "verifychain", 1, "nblocks" },
+diff --git a/src/rpc/rawtransaction.cpp b/src/rpc/rawtransaction.cpp
+index 5885422..3200ab6 100644
+--- a/src/rpc/rawtransaction.cpp
++++ b/src/rpc/rawtransaction.cpp
+@@ -857,6 +857,23 @@ const RPCResult decodepsbt_inputs{
+                     {RPCResult::Type::STR, "sig", "The signature itself"},
+                 }},
+             }},
++            {RPCResult::Type::ARR, "p2mr_leaves", /*optional=*/ true, "Leaf scripts of a post-quantum (P2MR) output",
++            {
++                {RPCResult::Type::OBJ, "", "",
++                {
++                    {RPCResult::Type::STR_HEX, "script", "A leaf script"},
++                    {RPCResult::Type::STR_HEX, "control_block", "The control block for this script"},
++                }},
++            }},
++            {RPCResult::Type::ARR, "pq_signatures", /*optional=*/ true, "",
++            {
++                {RPCResult::Type::OBJ, "", "The post-quantum signature for the pubkey and leaf hash combination",
++                {
++                    {RPCResult::Type::STR_HEX, "pubkey", "The ML-DSA-44 or SLH-DSA-SHA2-128s public key"},
++                    {RPCResult::Type::STR_HEX, "leaf_hash", "The leaf hash for this signature"},
++                    {RPCResult::Type::STR_HEX, "sig", "The signature itself"},
++                }},
++            }},
+             {RPCResult::Type::ARR, "taproot_scripts", /*optional=*/ true, "",
+             {
+                 {RPCResult::Type::OBJ, "", "",
+@@ -1267,6 +1284,29 @@ static RPCHelpMan decodepsbt()
+             in.pushKV("taproot_script_path_sigs", std::move(script_sigs));
+         }
+ 
++        // P2MR leaf scripts and post-quantum signatures
++        if (!input.m_p2mr_leaves.empty()) {
++            UniValue leaves(UniValue::VARR);
++            for (const auto& [script, control] : input.m_p2mr_leaves) {
++                UniValue leaf(UniValue::VOBJ);
++                leaf.pushKV("script", HexStr(script));
++                leaf.pushKV("control_block", HexStr(control));
++                leaves.push_back(std::move(leaf));
++            }
++            in.pushKV("p2mr_leaves", std::move(leaves));
++        }
++        if (!input.m_pq_sigs.empty()) {
++            UniValue sigs(UniValue::VARR);
++            for (const auto& [pubkey_leaf, sig] : input.m_pq_sigs) {
++                UniValue sigobj(UniValue::VOBJ);
++                sigobj.pushKV("pubkey", HexStr(pubkey_leaf.first));
++                sigobj.pushKV("leaf_hash", HexStr(pubkey_leaf.second));
++                sigobj.pushKV("sig", HexStr(sig));
++                sigs.push_back(std::move(sigobj));
++            }
++            in.pushKV("pq_signatures", std::move(sigs));
++        }
++
+         // Taproot leaf scripts
+         if (!input.m_tap_scripts.empty()) {
+             UniValue tap_scripts(UniValue::VARR);
+diff --git a/src/script/descriptor.cpp b/src/script/descriptor.cpp
+index 19315dd..570bb8b 100644
+--- a/src/script/descriptor.cpp
++++ b/src/script/descriptor.cpp
+@@ -9,6 +9,7 @@
+ #include <pubkey.h>
+ #include <musig.h>
+ #include <script/miniscript.h>
++#include <script/p2mr.h>
+ #include <script/parsing.h>
+ #include <script/script.h>
+ #include <script/signingprovider.h>
+@@ -1136,6 +1137,34 @@ public:
+     }
+ };
+ 
++/** A parsed qmr(KEYS,NONCE) or qescrow(BUYER,SELLER,ARBITER,REFUND,HEIGHT) descriptor: a P2MR output of a
++ *  post-quantum chain. There is no ranged form: one wallet seed derives unrelated keys per address. */
++class P2MRDescriptor final : public DescriptorImpl
++{
++    const P2MRPolicy m_policy;
++protected:
++    std::vector<CScript> MakeScripts(const std::vector<CPubKey>&, std::span<const CScript>, FlatSigningProvider& out) const override
++    {
++        const uint256 root{m_policy.GetRoot()};
++        out.p2mr_policies.emplace(root, m_policy);
++        return Vector(GetScriptForP2MR(root));
++    }
++    bool ToStringHelper(const SigningProvider*, std::string& out, const StringType type, const DescriptorCache*) const override
++    {
++        out = m_policy.ToString();
++        return type != StringType::PRIVATE; // secrets are never written into a descriptor
++    }
++public:
++    explicit P2MRDescriptor(P2MRPolicy policy) : DescriptorImpl({}, "qmr"), m_policy(std::move(policy)) {}
++
++    std::optional<OutputType> GetOutputType() const override { return OutputType::BECH32M; }
++    bool IsSingleType() const final { return true; }
++    std::optional<int64_t> ScriptSize() const override { return 2 + WITNESS_V2_P2MR_SIZE; }
++    std::optional<int64_t> MaxSatisfactionWeight(bool) const override { return m_policy.MaxSatisfactionWeight(g_pq_emergency_path); }
++    std::optional<int64_t> MaxSatisfactionElems() const override { return m_policy.MaxSatisfactionElems(); }
++    std::unique_ptr<DescriptorImpl> Clone() const override { return std::make_unique<P2MRDescriptor>(m_policy); }
++};
++
+ /** A parsed pk(P) descriptor. */
+ class PKDescriptor final : public DescriptorImpl
+ {
+@@ -2556,6 +2585,22 @@ std::vector<std::unique_ptr<DescriptorImpl>> ParseScript(uint32_t& key_exp_index
+         error = "Can only have tr at top level";
+         return {};
+     }
++    if (const bool escrow{ctx == ParseScriptContext::TOP && Func("qescrow", expr)}; escrow || (ctx == ParseScriptContext::TOP && Func("qmr", expr))) {
++        std::vector<std::string_view> args;
++        for (const auto& arg : util::Split(expr, ',')) args.emplace_back(arg.data(), arg.size());
++        expr = expr.last(0);
++        std::optional<P2MRPolicy> policy;
++        if (escrow) {
++            policy = P2MRPolicy::Escrow(args, error);
++        } else if (args.size() != 2) {
++            error = "qmr(): expected a key bundle and a nonce";
++        } else {
++            policy = P2MRPolicy::Single(args[0], args[1], error);
++        }
++        if (!policy) return {};
++        ret.emplace_back(std::make_unique<P2MRDescriptor>(std::move(*policy)));
++        return ret;
++    }
+     if (ctx == ParseScriptContext::TOP && Func("rawtr", expr)) {
+         auto arg = Expr(expr);
+         if (expr.size()) {
+@@ -2817,6 +2862,13 @@ std::unique_ptr<DescriptorImpl> InferScript(const CScript& script, ParseScriptCo
+         }
+     }
+ 
++    if (ctx == ParseScriptContext::TOP) {
++        P2MRPolicy policy;
++        if (const auto root{GetP2MRRoot(script)}; root && provider.GetP2MRPolicy(*root, policy)) {
++            return std::make_unique<P2MRDescriptor>(std::move(policy));
++        }
++    }
++
+     // The following descriptors are all top-level only descriptors.
+     // So if we are not at the top level, return early.
+     if (ctx != ParseScriptContext::TOP) return nullptr;
+diff --git a/src/script/p2mr.cpp b/src/script/p2mr.cpp
+new file mode 100644
+index 0000000..124cafc
+--- /dev/null
++++ b/src/script/p2mr.cpp
+@@ -0,0 +1,253 @@
++// Copyright (c) 2026 The coinlab developers
++// Distributed under the MIT software license, see the accompanying
++// file COPYING or http://www.opensource.org/licenses/mit-license.php.
++
++#include <script/p2mr.h>
++
++#include <script/interpreter.h>
++#include <serialize.h>
++#include <util/strencodings.h>
++
++#include <algorithm>
++#include <cassert>
++
++std::atomic<bool> g_pq_emergency_path{false};
++
++static constexpr unsigned char P2MR_TAPSCRIPT_CONTROL{TAPROOT_LEAF_TAPSCRIPT | 1};
++
++std::string PQKeyBundle::ToString() const
++{
++    return HexStr(ec) + HexStr(ml) + HexStr(slh);
++}
++
++std::optional<PQKeyBundle> PQKeyBundle::FromHex(std::string_view hex)
++{
++    const auto data{TryParseHex<unsigned char>(hex)};
++    if (!data || data->size() != SIZE || hex.size() != SIZE * 2) return std::nullopt;
++    PQKeyBundle ret;
++    ret.ec = XOnlyPubKey{std::span{*data}.first(32)};
++    ret.ml.assign(data->begin() + 32, data->end() - 32);
++    ret.slh.assign(data->end() - 32, data->end());
++    if (!ret.ec.IsFullyValid()) return std::nullopt;
++    return ret;
++}
++
++/** Append the checks of one party. The last opcode of a leaf leaves its result on the stack, the others verify. */
++static void AddChecks(CScript& script, const PQKeyBundle& key, bool emergency, bool last)
++{
++    if (emergency) {
++        script << key.slh << (last ? OP_CHECKSLHSIG : OP_CHECKSLHSIGVERIFY);
++    } else {
++        script << ToByteVector(key.ec) << OP_CHECKSIGVERIFY << key.ml << (last ? OP_CHECKMLSIG : OP_CHECKMLSIGVERIFY);
++    }
++}
++
++std::vector<CScript> P2MRPolicy::GetLeafScripts() const
++{
++    std::vector<CScript> ret;
++    for (const bool emergency : {false, true}) {
++        if (!IsEscrow()) {
++            CScript leaf;
++            if (emergency) leaf << ToByteVector(nonce) << OP_DROP;
++            AddChecks(leaf, keys.at(0), emergency, /*last=*/true);
++            ret.push_back(std::move(leaf));
++            continue;
++        }
++        for (const auto& [a, b] : {std::pair{BUYER, SELLER}, {BUYER, ARBITER}, {SELLER, ARBITER}}) {
++            CScript leaf;
++            AddChecks(leaf, keys.at(a), emergency, /*last=*/false);
++            AddChecks(leaf, keys.at(b), emergency, /*last=*/true);
++            ret.push_back(std::move(leaf));
++        }
++        CScript leaf;
++        leaf << int64_t{height} << OP_CHECKLOCKTIMEVERIFY << OP_DROP;
++        AddChecks(leaf, keys.at(REFUND), emergency, /*last=*/true);
++        ret.push_back(std::move(leaf));
++    }
++    return ret;
++}
++
++P2MRLeaves P2MRPolicy::GetLeaves() const
++{
++    const std::vector<CScript> scripts{GetLeafScripts()};
++    std::vector<uint256> level;
++    std::vector<std::vector<unsigned char>> controls(scripts.size(), {P2MR_TAPSCRIPT_CONTROL});
++    for (const CScript& script : scripts) level.push_back(ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, script));
++    for (size_t width{1}; level.size() > 1; width *= 2) {
++        for (size_t i{0}; i < controls.size(); ++i) {
++            const uint256& sibling{level.at((i / width) ^ 1)};
++            controls[i].insert(controls[i].end(), sibling.begin(), sibling.end());
++        }
++        std::vector<uint256> up;
++        for (size_t i{0}; i < level.size(); i += 2) up.push_back(ComputeTapbranchHash(level[i], level.at(i + 1)));
++        level = std::move(up);
++    }
++    P2MRLeaves ret;
++    for (size_t i{0}; i < scripts.size(); ++i) {
++        ret.emplace(std::vector<unsigned char>(scripts[i].begin(), scripts[i].end()), std::move(controls[i]));
++    }
++    return ret;
++}
++
++uint256 P2MRPolicy::GetRoot() const
++{
++    std::vector<uint256> level;
++    for (const CScript& script : GetLeafScripts()) level.push_back(ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, script));
++    while (level.size() > 1) {
++        std::vector<uint256> up;
++        for (size_t i{0}; i < level.size(); i += 2) up.push_back(ComputeTapbranchHash(level[i], level.at(i + 1)));
++        level = std::move(up);
++    }
++    return level.at(0);
++}
++
++int64_t P2MRPolicy::MaxSatisfactionWeight(bool emergency) const
++{
++    const auto item{[](size_t size) { return int64_t(GetSizeOfCompactSize(size) + size); }};
++    int64_t ret{0};
++    for (const auto& [script, control] : GetLeaves()) {
++        const auto leaf{ParseP2MRLeaf(script)};
++        assert(leaf);
++        if (leaf->emergency != emergency) continue;
++        int64_t size{item(script.size()) + item(control.size())};
++        for (const auto& check : leaf->checks) size += item(check.scheme ? GetPQSchemeInfo(*check.scheme).sig_size : 64);
++        ret = std::max(ret, size);
++    }
++    return ret;
++}
++
++int64_t P2MRPolicy::MaxSatisfactionElems() const
++{
++    return IsEscrow() ? 6 : 4;
++}
++
++std::string P2MRPolicy::ToString() const
++{
++    if (!IsEscrow()) return "qmr(" + keys.at(0).ToString() + "," + HexStr(nonce) + ")";
++    std::string ret{"qescrow("};
++    for (const auto& key : keys) ret += key.ToString() + ",";
++    return ret + util::ToString(height) + ")";
++}
++
++std::optional<P2MRPolicy> P2MRPolicy::Single(std::string_view keys, std::string_view nonce, std::string& error)
++{
++    const auto bundle{PQKeyBundle::FromHex(keys)};
++    if (!bundle) {
++        error = "qmr(): not a post-quantum key bundle (see getnewpqkey)";
++        return std::nullopt;
++    }
++    const auto bytes{TryParseHex<unsigned char>(nonce)};
++    if (!bytes || bytes->size() != 32 || nonce.size() != 64) {
++        error = "qmr(): the nonce must be 32 bytes of hex";
++        return std::nullopt;
++    }
++    return P2MRPolicy{.keys = {*bundle}, .nonce = uint256{*bytes}};
++}
++
++std::optional<P2MRPolicy> P2MRPolicy::Escrow(std::span<const std::string_view> args, std::string& error)
++{
++    if (args.size() != PARTIES + 1) {
++        error = "qescrow(): expected the keys of buyer, seller, arbiter and refund, then a block height";
++        return std::nullopt;
++    }
++    P2MRPolicy ret;
++    for (size_t i{0}; i < PARTIES; ++i) {
++        const auto bundle{PQKeyBundle::FromHex(args[i])};
++        if (!bundle) {
++            error = "qescrow(): not a post-quantum key bundle (see getnewpqkey)";
++            return std::nullopt;
++        }
++        ret.keys.push_back(*bundle);
++    }
++    // One party must not be able to fill two of the three seats.
++    for (const auto& [a, b] : {std::pair{BUYER, SELLER}, {BUYER, ARBITER}, {SELLER, ARBITER}}) {
++        const PQKeyBundle &x{ret.keys[a]}, &y{ret.keys[b]};
++        if (x.ec == y.ec || x.ml == y.ml || x.slh == y.slh) {
++            error = "qescrow(): buyer, seller and arbiter must have different keys";
++            return std::nullopt;
++        }
++    }
++    const auto height{ToIntegral<uint32_t>(args[PARTIES])};
++    if (!height || *height == 0 || *height >= LOCKTIME_THRESHOLD || util::ToString(*height) != args[PARTIES]) {
++        error = "qescrow(): invalid block height";
++        return std::nullopt;
++    }
++    ret.height = *height;
++    return ret;
++}
++
++std::optional<P2MRLeafInfo> ParseP2MRLeaf(std::span<const unsigned char> bytes)
++{
++    const CScript script(bytes.begin(), bytes.end());
++    P2MRLeafInfo ret;
++    auto pc{script.begin()};
++    opcodetype opcode;
++    std::vector<unsigned char> data;
++    bool done{false}, has_ml{false};
++    while (pc != script.end()) {
++        // Whatever follows a check that does not verify would change what the leaf means.
++        if (done || !script.GetOp(pc, opcode, data)) return std::nullopt;
++        if (opcode > OP_16 || opcode == OP_RESERVED) return std::nullopt;
++        const opcodetype pushed_by{opcode};
++        if (!script.GetOp(pc, opcode)) return std::nullopt;
++        const bool key32{data.size() == 32};
++        if (opcode == OP_DROP) {
++            if (!ret.checks.empty() || !key32) return std::nullopt;
++        } else if (opcode == OP_CHECKLOCKTIMEVERIFY) {
++            if (ret.locktime || !ret.checks.empty()) return std::nullopt;
++            if (pushed_by >= OP_1 && pushed_by <= OP_16) {
++                ret.locktime = CScript::DecodeOP_N(pushed_by);
++            } else {
++                if (data.empty() || data.size() > 5) return std::nullopt;
++                try {
++                    ret.locktime = CScriptNum(data, /*fRequireMinimal=*/true, 5).GetInt64();
++                } catch (const scriptnum_error&) {
++                    return std::nullopt;
++                }
++            }
++            if (*ret.locktime <= 0 || !script.GetOp(pc, opcode) || opcode != OP_DROP) return std::nullopt;
++        } else if (opcode == OP_CHECKSIGVERIFY) {
++            if (!key32) return std::nullopt;
++            ret.checks.push_back({std::nullopt, data});
++        } else if (const auto scheme{PQSchemeFromOpcode(opcode)}) {
++            if (opcode != OP_CHECKMLSIG && opcode != OP_CHECKMLSIGVERIFY && opcode != OP_CHECKSLHSIG && opcode != OP_CHECKSLHSIGVERIFY) return std::nullopt;
++            if (data.size() != GetPQSchemeInfo(*scheme).pubkey_size) return std::nullopt;
++            done = opcode == OP_CHECKMLSIG || opcode == OP_CHECKSLHSIG;
++            has_ml |= *scheme == PQScheme::MLDSA44;
++            ret.checks.push_back({scheme, data});
++        } else {
++            return std::nullopt;
++        }
++    }
++    if (!done) return std::nullopt;
++    ret.emergency = !has_ml;
++    return ret;
++}
++
++bool CheckP2MRLeaf(const uint256& root, std::span<const unsigned char> script, std::span<const unsigned char> control)
++{
++    if (control.size() < P2MR_CONTROL_BASE_SIZE || control.size() > P2MR_CONTROL_MAX_SIZE || (control.size() - P2MR_CONTROL_BASE_SIZE) % 32 != 0) return false;
++    if (control[0] != P2MR_TAPSCRIPT_CONTROL) return false;
++    uint256 hash{ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, script)};
++    for (size_t i{P2MR_CONTROL_BASE_SIZE}; i < control.size(); i += 32) hash = ComputeTapbranchHash(hash, control.subspan(i, 32));
++    return hash == root;
++}
++
++CScript GetScriptForP2MR(const uint256& root)
++{
++    return CScript() << OP_2 << ToByteVector(root);
++}
++
++std::optional<uint256> GetP2MRRoot(const CScript& script_pubkey)
++{
++    int version;
++    std::vector<unsigned char> program;
++    if (!script_pubkey.IsWitnessProgram(version, program) || version != 2 || program.size() != WITNESS_V2_P2MR_SIZE) return std::nullopt;
++    return uint256{program};
++}
++
++script_verify_flags GetWalletVerifyFlags(const CScript& script_pubkey)
++{
++    if (!GetP2MRRoot(script_pubkey)) return STANDARD_SCRIPT_VERIFY_FLAGS;
++    return STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_P2MR_PQSIG | SCRIPT_VERIFY_PQ_REQUIRED;
++}
+diff --git a/src/script/p2mr.h b/src/script/p2mr.h
+new file mode 100644
+index 0000000..5c3e874
+--- /dev/null
++++ b/src/script/p2mr.h
+@@ -0,0 +1,95 @@
++// Copyright (c) 2026 The coinlab developers
++// Distributed under the MIT software license, see the accompanying
++// file COPYING or http://www.opensource.org/licenses/mit-license.php.
++
++#ifndef BITCOIN_SCRIPT_P2MR_H
++#define BITCOIN_SCRIPT_P2MR_H
++
++#include <policy/policy.h>
++#include <pubkey.h>
++#include <script/pqsig.h>
++#include <script/script.h>
++#include <script/verify_flags.h>
++#include <support/allocators/secure.h>
++#include <uint256.h>
++
++#include <atomic>
++#include <cstdint>
++#include <map>
++#include <optional>
++#include <span>
++#include <string>
++#include <vector>
++
++/** Secret input of PQKeyFromSeed, wiped when freed. */
++using PQSeed = std::vector<unsigned char, secure_allocator<unsigned char>>;
++
++/** Sign through the hash-based emergency leaves instead of the everyday ones. Set once from -pqemergency. */
++extern std::atomic<bool> g_pq_emergency_path;
++
++/** The three public keys of one party. */
++struct PQKeyBundle {
++    static constexpr size_t SIZE{32 + 1312 + 32};
++
++    XOnlyPubKey ec;
++    std::vector<unsigned char> ml;
++    std::vector<unsigned char> slh;
++
++    std::string ToString() const;
++    /** nullopt unless the text is exactly one well-formed bundle. */
++    static std::optional<PQKeyBundle> FromHex(std::string_view hex);
++    friend bool operator==(const PQKeyBundle&, const PQKeyBundle&) = default;
++};
++
++/** Leaf scripts of a P2MR output with their control blocks. */
++using P2MRLeaves = std::map<std::vector<unsigned char>, std::vector<unsigned char>>;
++
++/** What the wallet knows how to lock coins with. The everyday leaves need ML-DSA and Schnorr from each
++ *  signer; every policy also has SLH-DSA leaves, the only ones left if ML-DSA is ever switched off.
++ *  - one key: the nonce keeps the emergency leaf, whose hash every spend reveals, different per address
++ *  - escrow: any two of buyer, seller and arbiter, or the refund key alone from a block height on */
++struct P2MRPolicy {
++    enum Party : size_t { BUYER, SELLER, ARBITER, REFUND, PARTIES };
++
++    std::vector<PQKeyBundle> keys; //!< one key, or PARTIES keys
++    uint256 nonce;                 //!< one key only
++    uint32_t height{0};            //!< escrow only
++
++    bool IsEscrow() const { return keys.size() == PARTIES; }
++    /** Leaf scripts in tree order, everyday ones first. The tree is perfectly balanced. */
++    std::vector<CScript> GetLeafScripts() const;
++    uint256 GetRoot() const;
++    P2MRLeaves GetLeaves() const;
++    /** Largest witness of the leaves in use (everyday or emergency), in bytes without the item count. */
++    int64_t MaxSatisfactionWeight(bool emergency) const;
++    int64_t MaxSatisfactionElems() const;
++    /** Descriptor text, without checksum: qmr(KEYS,NONCE) or qescrow(BUYER,SELLER,ARBITER,REFUND,HEIGHT). */
++    std::string ToString() const;
++
++    static std::optional<P2MRPolicy> Single(std::string_view keys, std::string_view nonce, std::string& error);
++    static std::optional<P2MRPolicy> Escrow(std::span<const std::string_view> args, std::string& error);
++};
++
++/** A leaf that is nothing but signature checks, all required, perhaps from a block height on. */
++struct P2MRLeafInfo {
++    struct Check {
++        std::optional<PQScheme> scheme; //!< nullopt for Schnorr
++        std::vector<unsigned char> pubkey;
++    };
++    std::vector<Check> checks;
++    std::optional<int64_t> locktime;
++    bool emergency{false}; //!< no ML-DSA check
++};
++std::optional<P2MRLeafInfo> ParseP2MRLeaf(std::span<const unsigned char> script);
++
++/** Whether the control block proves that the leaf belongs to root. */
++bool CheckP2MRLeaf(const uint256& root, std::span<const unsigned char> script, std::span<const unsigned char> control);
++
++CScript GetScriptForP2MR(const uint256& root);
++/** The Merkle root if this is a P2MR output. */
++std::optional<uint256> GetP2MRRoot(const CScript& script_pubkey);
++
++/** Flags to check our own signatures with before handing them out. */
++script_verify_flags GetWalletVerifyFlags(const CScript& script_pubkey);
++
++#endif // BITCOIN_SCRIPT_P2MR_H
+diff --git a/src/script/sign.cpp b/src/script/sign.cpp
+index 9ea2157..7686857 100644
+--- a/src/script/sign.cpp
++++ b/src/script/sign.cpp
+@@ -16,6 +16,7 @@
+ #include <script/script.h>
+ #include <script/signingprovider.h>
+ #include <script/solver.h>
++#include <script/p2mr.h>
+ #include <uint256.h>
+ #include <util/translation.h>
+ #include <util/vector.h>
+@@ -61,7 +62,7 @@ bool MutableTransactionSignatureCreator::CreateSig(const SigningProvider& provid
+     return true;
+ }
+ 
+-std::optional<uint256> MutableTransactionSignatureCreator::ComputeSchnorrSignatureHash(const uint256* leaf_hash, SigVersion sigversion) const
++std::optional<uint256> MutableTransactionSignatureCreator::ComputeSchnorrSignatureHash(const uint256* leaf_hash, SigVersion sigversion, uint8_t key_version) const
+ {
+     assert(sigversion == SigVersion::TAPROOT || sigversion == SigVersion::TAPSCRIPT);
+ 
+@@ -81,7 +82,7 @@ std::optional<uint256> MutableTransactionSignatureCreator::ComputeSchnorrSignatu
+         execdata.m_tapleaf_hash = *leaf_hash;
+     }
+     uint256 hash;
+-    if (!SignatureHashSchnorr(hash, execdata, m_txto, nIn, nHashType, sigversion, *m_txdata, MissingDataBehavior::FAIL)) return std::nullopt;
++    if (!SignatureHashSchnorr(hash, execdata, m_txto, nIn, nHashType, sigversion, *m_txdata, MissingDataBehavior::FAIL, key_version)) return std::nullopt;
+     return hash;
+ }
+ 
+@@ -100,6 +101,23 @@ bool MutableTransactionSignatureCreator::CreateSchnorrSig(const SigningProvider&
+     return true;
+ }
+ 
++bool MutableTransactionSignatureCreator::CreatePQSig(const SigningProvider& provider, std::vector<unsigned char>& sig, PQScheme scheme, std::span<const unsigned char> pubkey, const uint256& leaf_hash) const
++{
++    PQSeed seed;
++    if (!provider.GetPQSeed(pubkey, seed)) return false;
++    // The scheme is the key version, so this hash is never signed with another scheme.
++    const std::optional<uint256> hash{ComputeSchnorrSignatureHash(&leaf_hash, SigVersion::TAPSCRIPT, static_cast<uint8_t>(scheme))};
++    if (!hash) return false;
++
++    std::vector<unsigned char> derived_pubkey;
++    PQSeed seckey(GetPQSchemeInfo(scheme).seckey_size), rnd(32);
++    if (!PQKeyFromSeed(scheme, seed, derived_pubkey, seckey) || !std::ranges::equal(derived_pubkey, pubkey)) return false;
++    GetStrongRandBytes(rnd);
++    if (!PQSign(scheme, *hash, seckey, pubkey, rnd, sig)) return false;
++    if (nHashType) sig.push_back(nHashType);
++    return true;
++}
++
+ std::vector<uint8_t> MutableTransactionSignatureCreator::CreateMuSig2Nonce(const SigningProvider& provider, const CPubKey& aggregate_pubkey, const CPubKey& script_pubkey, const CPubKey& part_pubkey, const uint256* leaf_hash, const uint256* merkle_root, SigVersion sigversion, const SignatureData& sigdata) const
+ {
+     assert(sigversion == SigVersion::TAPROOT || sigversion == SigVersion::TAPSCRIPT);
+@@ -619,6 +637,70 @@ static bool SignTaproot(const SigningProvider& provider, const BaseSignatureCrea
+     return false;
+ }
+ 
++/** Satisfy a P2MR output. Creates every signature it can, so that others can complete what is missing. */
++static bool SignP2MR(const SigningProvider& provider, const BaseSignatureCreator& creator, const uint256& root, SignatureData& sigdata, std::vector<valtype>& result)
++{
++    if (P2MRPolicy policy; provider.GetP2MRPolicy(root, policy)) {
++        for (auto& [script, control] : policy.GetLeaves()) sigdata.p2mr_leaves.insert_or_assign(script, control);
++    }
++
++    std::vector<valtype> smallest;
++    for (const auto& [script, control] : sigdata.p2mr_leaves) {
++        // Leaves may come from someone else's PSBT.
++        if (!CheckP2MRLeaf(root, script, control)) continue;
++        const auto leaf{ParseP2MRLeaf(script)};
++        if (!leaf) continue;
++        if (leaf->locktime && !creator.Checker().CheckLockTime(CScriptNum{*leaf->locktime})) continue;
++
++        const uint256 leaf_hash{ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, script)};
++        const bool create{leaf->emergency == g_pq_emergency_path};
++        bool complete{true};
++        std::vector<valtype> stack;
++        // A signature that came with the PSBT is used only if it is valid, so that a bad one cannot
++        // hide a leaf that could be completed.
++        ScriptExecutionData execdata;
++        execdata.m_annex_init = true;
++        execdata.m_annex_present = false;
++        execdata.m_codeseparator_pos_init = true;
++        execdata.m_codeseparator_pos = 0xFFFFFFFF;
++        execdata.m_tapleaf_hash_init = true;
++        execdata.m_tapleaf_hash = leaf_hash;
++        for (const auto& [scheme, pubkey] : leaf->checks) {
++            valtype sig;
++            if (scheme) {
++                auto& sigs{sigdata.pq_sigs};
++                const auto key{std::make_pair(pubkey, leaf_hash)};
++                if (const auto it{sigs.find(key)}; it != sigs.end() && creator.Checker().CheckPQSignature(it->second, pubkey, *scheme, SigVersion::TAPSCRIPT, execdata, nullptr)) {
++                    sig = it->second;
++                } else if (create && creator.CreatePQSig(provider, sig, *scheme, pubkey, leaf_hash)) {
++                    sigs.insert_or_assign(key, sig);
++                } else {
++                    complete = false;
++                }
++            } else {
++                auto& sigs{sigdata.taproot_script_sigs};
++                const auto key{std::make_pair(XOnlyPubKey{pubkey}, leaf_hash)};
++                if (const auto it{sigs.find(key)}; it != sigs.end() && creator.Checker().CheckSchnorrSignature(it->second, pubkey, SigVersion::TAPSCRIPT, execdata, nullptr)) {
++                    sig = it->second;
++                } else if (create && creator.CreateSchnorrSig(provider, sig, key.first, &leaf_hash, nullptr, SigVersion::TAPSCRIPT)) {
++                    sigs.insert_or_assign(key, sig);
++                } else {
++                    complete = false;
++                }
++            }
++            // The first check takes its signature from the top of the stack.
++            stack.insert(stack.begin(), std::move(sig));
++        }
++        if (!complete) continue;
++        stack.push_back(script);
++        stack.push_back(control);
++        if (smallest.empty() || GetSerializeSize(stack) < GetSerializeSize(smallest)) smallest = std::move(stack);
++    }
++    if (smallest.empty()) return false;
++    result = std::move(smallest);
++    return true;
++}
++
+ /**
+  * Sign scriptPubKey using signature made with creator.
+  * Signatures are returned in scriptSigRet (or returns false if scriptPubKey can't be signed),
+@@ -638,7 +720,9 @@ static bool SignStep(const SigningProvider& provider, const BaseSignatureCreator
+     switch (whichTypeRet) {
+     case TxoutType::NONSTANDARD:
+     case TxoutType::NULL_DATA:
++        return false;
+     case TxoutType::WITNESS_UNKNOWN:
++        if (const auto root{GetP2MRRoot(scriptPubKey)}) return SignP2MR(provider, creator, *root, sigdata, ret);
+         return false;
+     case TxoutType::PUBKEY:
+         if (!CreateSig(creator, sigdata, provider, sig, CPubKey(vSolutions[0]), scriptPubKey, sigversion)) return false;
+@@ -785,6 +869,10 @@ bool ProduceSignature(const SigningProvider& provider, const BaseSignatureCreato
+             sigdata.scriptWitness.stack = std::move(result);
+         }
+         result.clear();
++    } else if (!P2SH && GetP2MRRoot(fromPubKey)) {
++        sigdata.witness = true;
++        if (solved) sigdata.scriptWitness.stack = std::move(result);
++        result.clear();
+     } else if (solved && whichType == TxoutType::WITNESS_UNKNOWN) {
+         sigdata.witness = true;
+     }
+@@ -796,7 +884,7 @@ bool ProduceSignature(const SigningProvider& provider, const BaseSignatureCreato
+     sigdata.scriptSig = PushAll(result);
+ 
+     // Test solution
+-    sigdata.complete = solved && VerifyScript(sigdata.scriptSig, fromPubKey, &sigdata.scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS, creator.Checker());
++    sigdata.complete = solved && VerifyScript(sigdata.scriptSig, fromPubKey, &sigdata.scriptWitness, GetWalletVerifyFlags(fromPubKey), creator.Checker());
+     return sigdata.complete;
+ }
+ 
+@@ -845,7 +933,7 @@ SignatureData DataFromTransaction(const CMutableTransaction& tx, unsigned int nI
+     // Get signatures
+     MutableTransactionSignatureChecker tx_checker(&tx, nIn, txout.nValue, MissingDataBehavior::FAIL);
+     SignatureExtractorChecker extractor_checker(data, tx_checker);
+-    if (VerifyScript(data.scriptSig, txout.scriptPubKey, &data.scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS, extractor_checker)) {
++    if (VerifyScript(data.scriptSig, txout.scriptPubKey, &data.scriptWitness, GetWalletVerifyFlags(txout.scriptPubKey), extractor_checker)) {
+         data.complete = true;
+         return data;
+     }
+@@ -929,6 +1017,7 @@ public:
+     DummySignatureChecker() = default;
+     bool CheckECDSASignature(const std::vector<unsigned char>& sig, const std::vector<unsigned char>& vchPubKey, const CScript& scriptCode, SigVersion sigversion) const override { return sig.size() != 0; }
+     bool CheckSchnorrSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror) const override { return sig.size() != 0; }
++    bool CheckPQSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, PQScheme scheme, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror) const override { return sig.size() != 0; }
+     bool CheckLockTime(const CScriptNum& nLockTime) const override { return true; }
+     bool CheckSequence(const CScriptNum& nSequence) const override { return true; }
+ };
+@@ -964,6 +1053,11 @@ public:
+         sig.assign(64, '\000');
+         return true;
+     }
++    bool CreatePQSig(const SigningProvider& provider, std::vector<unsigned char>& sig, PQScheme scheme, std::span<const unsigned char> pubkey, const uint256& leaf_hash) const override
++    {
++        sig.assign(GetPQSchemeInfo(scheme).sig_size, '\000');
++        return true;
++    }
+     std::vector<uint8_t> CreateMuSig2Nonce(const SigningProvider& provider, const CPubKey& aggregate_pubkey, const CPubKey& script_pubkey, const CPubKey& part_pubkey, const uint256* leaf_hash, const uint256* merkle_root, SigVersion sigversion, const SignatureData& sigdata) const override
+     {
+         std::vector<uint8_t> out;
+@@ -1056,7 +1150,7 @@ bool SignTransaction(CMutableTransaction& mtx, const SigningProvider* keystore,
+         }
+ 
+         ScriptError serror = SCRIPT_ERR_OK;
+-        if (!sigdata.complete && !VerifyScript(txin.scriptSig, prevPubKey, &txin.scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS, TransactionSignatureChecker(&txConst, i, amount, txdata, MissingDataBehavior::FAIL), &serror)) {
++        if (!sigdata.complete && !VerifyScript(txin.scriptSig, prevPubKey, &txin.scriptWitness, GetWalletVerifyFlags(prevPubKey), TransactionSignatureChecker(&txConst, i, amount, txdata, MissingDataBehavior::FAIL), &serror)) {
+             if (serror == SCRIPT_ERR_INVALID_STACK_OPERATION) {
+                 // Unable to sign input and verification failed (possible attempt to partially sign).
+                 input_errors[i] = Untranslated("Unable to sign input, invalid stack size (possibly missing key)");
+diff --git a/src/script/sign.h b/src/script/sign.h
+index 8d50275..d5fbe3c 100644
+--- a/src/script/sign.h
++++ b/src/script/sign.h
+@@ -34,6 +34,8 @@ public:
+     /** Create a singular (non-script) signature. */
+     virtual bool CreateSig(const SigningProvider& provider, std::vector<unsigned char>& vchSig, const CKeyID& keyid, const CScript& scriptCode, SigVersion sigversion) const =0;
+     virtual bool CreateSchnorrSig(const SigningProvider& provider, std::vector<unsigned char>& sig, const XOnlyPubKey& pubkey, const uint256* leaf_hash, const uint256* merkle_root, SigVersion sigversion) const =0;
++    /** Create a post-quantum signature for a P2MR leaf. */
++    virtual bool CreatePQSig(const SigningProvider& provider, std::vector<unsigned char>& sig, PQScheme scheme, std::span<const unsigned char> pubkey, const uint256& leaf_hash) const { return false; }
+     virtual std::vector<uint8_t> CreateMuSig2Nonce(const SigningProvider& provider, const CPubKey& aggregate_pubkey, const CPubKey& script_pubkey, const CPubKey& part_pubkey, const uint256* leaf_hash, const uint256* merkle_root, SigVersion sigversion, const SignatureData& sigdata) const =0;
+     virtual bool CreateMuSig2PartialSig(const SigningProvider& provider, uint256& partial_sig, const CPubKey& aggregate_pubkey, const CPubKey& script_pubkey, const CPubKey& part_pubkey, const uint256* leaf_hash, const std::vector<std::pair<uint256, bool>>& tweaks, SigVersion sigversion, const SignatureData& sigdata) const =0;
+     virtual bool CreateMuSig2AggregateSig(const std::vector<CPubKey>& participants, std::vector<uint8_t>& sig, const CPubKey& aggregate_pubkey, const CPubKey& script_pubkey, const uint256* leaf_hash, const std::vector<std::pair<uint256, bool>>& tweaks, SigVersion sigversion, const SignatureData& sigdata) const =0;
+@@ -49,7 +51,7 @@ class MutableTransactionSignatureCreator : public BaseSignatureCreator
+     const MutableTransactionSignatureChecker checker;
+     const PrecomputedTransactionData* m_txdata;
+ 
+-    std::optional<uint256> ComputeSchnorrSignatureHash(const uint256* leaf_hash, SigVersion sigversion) const;
++    std::optional<uint256> ComputeSchnorrSignatureHash(const uint256* leaf_hash, SigVersion sigversion, uint8_t key_version = 0) const;
+ 
+ public:
+     MutableTransactionSignatureCreator(const CMutableTransaction& tx LIFETIMEBOUND, unsigned int input_idx, const CAmount& amount, int hash_type);
+@@ -57,6 +59,7 @@ public:
+     const BaseSignatureChecker& Checker() const override { return checker; }
+     bool CreateSig(const SigningProvider& provider, std::vector<unsigned char>& vchSig, const CKeyID& keyid, const CScript& scriptCode, SigVersion sigversion) const override;
+     bool CreateSchnorrSig(const SigningProvider& provider, std::vector<unsigned char>& sig, const XOnlyPubKey& pubkey, const uint256* leaf_hash, const uint256* merkle_root, SigVersion sigversion) const override;
++    bool CreatePQSig(const SigningProvider& provider, std::vector<unsigned char>& sig, PQScheme scheme, std::span<const unsigned char> pubkey, const uint256& leaf_hash) const override;
+     std::vector<uint8_t> CreateMuSig2Nonce(const SigningProvider& provider, const CPubKey& aggregate_pubkey, const CPubKey& script_pubkey, const CPubKey& part_pubkey, const uint256* leaf_hash, const uint256* merkle_root, SigVersion sigversion, const SignatureData& sigdata) const override;
+     bool CreateMuSig2PartialSig(const SigningProvider& provider, uint256& partial_sig, const CPubKey& aggregate_pubkey, const CPubKey& script_pubkey, const CPubKey& part_pubkey, const uint256* leaf_hash, const std::vector<std::pair<uint256, bool>>& tweaks, SigVersion sigversion, const SignatureData& sigdata) const override;
+     bool CreateMuSig2AggregateSig(const std::vector<CPubKey>& participants, std::vector<uint8_t>& sig, const CPubKey& aggregate_pubkey, const CPubKey& script_pubkey, const uint256* leaf_hash, const std::vector<std::pair<uint256, bool>>& tweaks, SigVersion sigversion, const SignatureData& sigdata) const override;
+@@ -97,6 +100,8 @@ struct SignatureData {
+     std::map<std::vector<uint8_t>, std::vector<uint8_t>> hash256_preimages; ///< Mapping from a HASH256 hash to its preimage provided to solve a Script
+     std::map<std::vector<uint8_t>, std::vector<uint8_t>> ripemd160_preimages; ///< Mapping from a RIPEMD160 hash to its preimage provided to solve a Script
+     std::map<std::vector<uint8_t>, std::vector<uint8_t>> hash160_preimages; ///< Mapping from a HASH160 hash to its preimage provided to solve a Script
++    P2MRLeaves p2mr_leaves; ///< Leaf scripts of a P2MR output with their control blocks.
++    std::map<std::pair<std::vector<unsigned char>, uint256>, std::vector<unsigned char>> pq_sigs; ///< (Partial) post-quantum signatures, indexed by public key and leaf hash.
+     //! Map MuSig2 aggregate pubkeys to its participants
+     std::map<CPubKey, std::vector<CPubKey>> musig2_pubkeys;
+     //! Mapping from pair of MuSig2 aggregate pubkey, and tapleaf hash to map of MuSig2 participant pubkeys to MuSig2 public nonce
+diff --git a/src/script/signingprovider.cpp b/src/script/signingprovider.cpp
+index 1959654..43d1483 100644
+--- a/src/script/signingprovider.cpp
++++ b/src/script/signingprovider.cpp
+@@ -52,6 +52,15 @@ bool HidingSigningProvider::GetTaprootBuilder(const XOnlyPubKey& output_key, Tap
+ {
+     return m_provider->GetTaprootBuilder(output_key, builder);
+ }
++bool HidingSigningProvider::GetP2MRPolicy(const uint256& root, P2MRPolicy& policy) const
++{
++    return m_provider->GetP2MRPolicy(root, policy);
++}
++bool HidingSigningProvider::GetPQSeed(std::span<const unsigned char> pubkey, PQSeed& seed) const
++{
++    if (m_hide_secret) return false;
++    return m_provider->GetPQSeed(pubkey, seed);
++}
+ std::vector<CPubKey> HidingSigningProvider::GetMuSig2ParticipantPubkeys(const CPubKey& pubkey) const
+ {
+     if (m_hide_origin) return {};
+@@ -102,6 +111,11 @@ bool FlatSigningProvider::GetTaprootSpendData(const XOnlyPubKey& output_key, Tap
+     }
+     return false;
+ }
++bool FlatSigningProvider::GetP2MRPolicy(const uint256& root, P2MRPolicy& policy) const { return LookupHelper(p2mr_policies, root, policy); }
++bool FlatSigningProvider::GetPQSeed(std::span<const unsigned char> pubkey, PQSeed& seed) const
++{
++    return LookupHelper(pq_seeds, std::vector<unsigned char>(pubkey.begin(), pubkey.end()), seed);
++}
+ bool FlatSigningProvider::GetTaprootBuilder(const XOnlyPubKey& output_key, TaprootBuilder& builder) const
+ {
+     return LookupHelper(tr_trees, output_key, builder);
+@@ -149,6 +163,8 @@ FlatSigningProvider& FlatSigningProvider::Merge(FlatSigningProvider&& b)
+     origins.merge(b.origins);
+     tr_trees.merge(b.tr_trees);
+     aggregate_pubkeys.merge(b.aggregate_pubkeys);
++    p2mr_policies.merge(b.p2mr_policies);
++    pq_seeds.merge(b.pq_seeds);
+     // We shouldn't be merging 2 different sessions, just overwrite with b's sessions.
+     if (!musig2_secnonces) musig2_secnonces = b.musig2_secnonces;
+     return *this;
+@@ -349,6 +365,22 @@ bool MultiSigningProvider::GetTaprootBuilder(const XOnlyPubKey& output_key, Tapr
+     return false;
+ }
+ 
++bool MultiSigningProvider::GetP2MRPolicy(const uint256& root, P2MRPolicy& policy) const
++{
++    for (const auto& provider : m_providers) {
++        if (provider && provider->GetP2MRPolicy(root, policy)) return true;
++    }
++    return false;
++}
++
++bool MultiSigningProvider::GetPQSeed(std::span<const unsigned char> pubkey, PQSeed& seed) const
++{
++    for (const auto& provider : m_providers) {
++        if (provider && provider->GetPQSeed(pubkey, seed)) return true;
++    }
++    return false;
++}
++
+ /*static*/ TaprootBuilder::NodeInfo TaprootBuilder::Combine(NodeInfo&& a, NodeInfo&& b)
+ {
+     NodeInfo ret;
+diff --git a/src/script/signingprovider.h b/src/script/signingprovider.h
+index 31422bb..b3b6ab5 100644
+--- a/src/script/signingprovider.h
++++ b/src/script/signingprovider.h
+@@ -12,6 +12,7 @@
+ #include <musig.h>
+ #include <pubkey.h>
+ #include <script/keyorigin.h>
++#include <script/p2mr.h>
+ #include <script/script.h>
+ #include <sync.h>
+ 
+@@ -165,6 +166,10 @@ public:
+     virtual bool GetKeyOrigin(const CKeyID& keyid, KeyOriginInfo& info) const { return false; }
+     virtual bool GetTaprootSpendData(const XOnlyPubKey& output_key, TaprootSpendData& spenddata) const { return false; }
+     virtual bool GetTaprootBuilder(const XOnlyPubKey& output_key, TaprootBuilder& builder) const { return false; }
++    /** How a P2MR output (post-quantum chain) with this Merkle root can be spent. */
++    virtual bool GetP2MRPolicy(const uint256& root, P2MRPolicy& policy) const { return false; }
++    /** The secret seed behind a post-quantum public key. */
++    virtual bool GetPQSeed(std::span<const unsigned char> pubkey, PQSeed& seed) const { return false; }
+     virtual std::vector<CPubKey> GetMuSig2ParticipantPubkeys(const CPubKey& pubkey) const { return {}; }
+     virtual std::map<CPubKey, std::vector<CPubKey>> GetAllMuSig2ParticipantPubkeys() const {return {}; }
+     virtual void SetMuSig2SecNonce(const uint256& id, MuSig2SecNonce&& nonce) const {}
+@@ -213,6 +218,8 @@ public:
+     bool GetKeyOrigin(const CKeyID& keyid, KeyOriginInfo& info) const override;
+     bool GetTaprootSpendData(const XOnlyPubKey& output_key, TaprootSpendData& spenddata) const override;
+     bool GetTaprootBuilder(const XOnlyPubKey& output_key, TaprootBuilder& builder) const override;
++    bool GetP2MRPolicy(const uint256& root, P2MRPolicy& policy) const override;
++    bool GetPQSeed(std::span<const unsigned char> pubkey, PQSeed& seed) const override;
+     std::vector<CPubKey> GetMuSig2ParticipantPubkeys(const CPubKey& pubkey) const override;
+     std::map<CPubKey, std::vector<CPubKey>> GetAllMuSig2ParticipantPubkeys() const override;
+     void SetMuSig2SecNonce(const uint256& id, MuSig2SecNonce&& nonce) const override;
+@@ -229,6 +236,8 @@ struct FlatSigningProvider final : public SigningProvider
+     std::map<XOnlyPubKey, TaprootBuilder> tr_trees; /** Map from output key to Taproot tree (which can then make the TaprootSpendData */
+     std::map<CPubKey, std::vector<CPubKey>> aggregate_pubkeys; /** MuSig2 aggregate pubkeys */
+     std::map<uint256, MuSig2SecNonce>* musig2_secnonces{nullptr};
++    std::map<uint256, P2MRPolicy> p2mr_policies; /** P2MR outputs by Merkle root */
++    std::map<std::vector<unsigned char>, PQSeed> pq_seeds; /** Post-quantum secret seeds by public key */
+ 
+     bool GetCScript(const CScriptID& scriptid, CScript& script) const override;
+     bool GetPubKey(const CKeyID& keyid, CPubKey& pubkey) const override;
+@@ -237,6 +246,8 @@ struct FlatSigningProvider final : public SigningProvider
+     bool GetKey(const CKeyID& keyid, CKey& key) const override;
+     bool GetTaprootSpendData(const XOnlyPubKey& output_key, TaprootSpendData& spenddata) const override;
+     bool GetTaprootBuilder(const XOnlyPubKey& output_key, TaprootBuilder& builder) const override;
++    bool GetP2MRPolicy(const uint256& root, P2MRPolicy& policy) const override;
++    bool GetPQSeed(std::span<const unsigned char> pubkey, PQSeed& seed) const override;
+     std::vector<CPubKey> GetMuSig2ParticipantPubkeys(const CPubKey& pubkey) const override;
+     std::map<CPubKey, std::vector<CPubKey>> GetAllMuSig2ParticipantPubkeys() const override;
+     void SetMuSig2SecNonce(const uint256& id, MuSig2SecNonce&& nonce) const override;
+@@ -335,6 +346,8 @@ public:
+     bool GetKey(const CKeyID& keyid, CKey& key) const override;
+     bool GetTaprootSpendData(const XOnlyPubKey& output_key, TaprootSpendData& spenddata) const override;
+     bool GetTaprootBuilder(const XOnlyPubKey& output_key, TaprootBuilder& builder) const override;
++    bool GetP2MRPolicy(const uint256& root, P2MRPolicy& policy) const override;
++    bool GetPQSeed(std::span<const unsigned char> pubkey, PQSeed& seed) const override;
+ };
+ 
+ #endif // BITCOIN_SCRIPT_SIGNINGPROVIDER_H
+diff --git a/src/wallet/CMakeLists.txt b/src/wallet/CMakeLists.txt
+index 36fd3ef..ace9419 100644
+--- a/src/wallet/CMakeLists.txt
++++ b/src/wallet/CMakeLists.txt
+@@ -16,11 +16,13 @@ add_library(bitcoin_wallet STATIC EXCLUDE_FROM_ALL
+   interfaces.cpp
+   load.cpp
+   migrate.cpp
++  pqspkm.cpp
+   receive.cpp
+   rpc/addresses.cpp
+   rpc/backup.cpp
+   rpc/coins.cpp
+   rpc/encrypt.cpp
++  rpc/pq.cpp
+   rpc/signmessage.cpp
+   rpc/spend.cpp
+   rpc/transactions.cpp
+diff --git a/src/wallet/feebumper.cpp b/src/wallet/feebumper.cpp
+index 7f84c6f..5f075c8 100644
+--- a/src/wallet/feebumper.cpp
++++ b/src/wallet/feebumper.cpp
+@@ -7,6 +7,7 @@
+ #include <interfaces/chain.h>
+ #include <policy/fees/block_policy_estimator.h>
+ #include <policy/policy.h>
++#include <script/p2mr.h>
+ #include <util/moneystr.h>
+ #include <util/rbf.h>
+ #include <util/translation.h>
+@@ -223,7 +224,7 @@ Result CreateRateBumpTransaction(CWallet& wallet, const Txid& txid, const CCoinC
+             SignatureWeights weights;
+             TransactionSignatureChecker tx_checker(wtx.tx.get(), i, coin.out.nValue, txdata, MissingDataBehavior::FAIL);
+             SignatureWeightChecker size_checker(weights, tx_checker);
+-            VerifyScript(txin.scriptSig, coin.out.scriptPubKey, &txin.scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS, size_checker);
++            VerifyScript(txin.scriptSig, coin.out.scriptPubKey, &txin.scriptWitness, GetWalletVerifyFlags(coin.out.scriptPubKey), size_checker);
+             // Add the difference between max and current to input_weight so that it represents the largest the input could be
+             input_weight += weights.GetWeightDiffToMax();
+             new_coin_control.SetInputWeight(txin.prevout, input_weight);
+diff --git a/src/wallet/init.cpp b/src/wallet/init.cpp
+index ccd82e7..901d0da 100644
+--- a/src/wallet/init.cpp
++++ b/src/wallet/init.cpp
+@@ -14,6 +14,7 @@
+ #include <node/context.h>
+ #include <node/interface_ui.h>
+ #include <outputtype.h>
++#include <script/p2mr.h>
+ #include <univalue.h>
+ #include <util/check.h>
+ #include <util/moneystr.h>
+@@ -63,6 +64,7 @@ void WalletInit::AddWalletOptions(ArgsManager& argsman) const
+         CURRENCY_UNIT, FormatMoney(DEFAULT_TRANSACTION_MAXFEE)), ArgsManager::ALLOW_ANY, OptionsCategory::DEBUG_TEST);
+     argsman.AddArg("-mintxfee=<amt>", strprintf("Fee rates (in %s/kvB) smaller than this are considered zero fee for transaction creation (default: %s)",
+                                                             CURRENCY_UNIT, FormatMoney(DEFAULT_TRANSACTION_MINFEE)), ArgsManager::ALLOW_ANY, OptionsCategory::WALLET);
++    argsman.AddArg("-pqemergency", "Spend with the hash-based SLH-DSA keys alone. Only for when ML-DSA has been broken or switched off: transactions get about twice as large (default: 0)", ArgsManager::ALLOW_ANY, OptionsCategory::WALLET);
+ #ifdef ENABLE_EXTERNAL_SIGNER
+     argsman.AddArg("-signer=<cmd>", "External signing tool, see doc/external-signer.md", ArgsManager::ALLOW_ANY, OptionsCategory::WALLET);
+ #endif
+@@ -92,6 +94,8 @@ bool WalletInit::ParameterInteraction() const
+         return true;
+     }
+ 
++    g_pq_emergency_path = gArgs.GetBoolArg("-pqemergency", false);
++
+     if (gArgs.GetBoolArg("-blocksonly", DEFAULT_BLOCKSONLY) && gArgs.SoftSetBoolArg("-walletbroadcast", false)) {
+         LogInfo("Parameter interaction: -blocksonly=1 -> setting -walletbroadcast=0");
+     }
+diff --git a/src/wallet/pqspkm.cpp b/src/wallet/pqspkm.cpp
+new file mode 100644
+index 0000000..2d31f86
+--- /dev/null
++++ b/src/wallet/pqspkm.cpp
+@@ -0,0 +1,509 @@
++// Copyright (c) 2026 The coinlab developers
++// Distributed under the MIT software license, see the accompanying
++// file COPYING or http://www.opensource.org/licenses/mit-license.php.
++
++#include <wallet/pqspkm.h>
++
++#include <addresstype.h>
++#include <bech32.h>
++#include <crypto/common.h>
++#include <hash.h>
++#include <key.h>
++#include <outputtype.h>
++#include <psbt.h>
++#include <script/sign.h>
++#include <support/cleanse.h>
++#include <util/check.h>
++#include <util/strencodings.h>
++#include <util/translation.h>
++#include <wallet/crypter.h>
++#include <wallet/walletdb.h>
++
++#include <algorithm>
++#include <stdexcept>
++
++using common::PSBTError;
++
++namespace wallet {
++static const std::string SEED_HRP{"qgtmseed"};
++
++namespace {
++/** One step of the derivation: 32 secret bytes from a label and earlier secret bytes. */
++PQSeed Derive(const std::string& label, std::span<const unsigned char> secret)
++{
++    uint256 hash{(HashWriter{TaggedHash("qgtm/wallet/" + label)} << secret).GetSHA256()};
++    PQSeed ret(hash.begin(), hash.end());
++    memory_cleanse(hash.data(), hash.size());
++    return ret;
++}
++
++/** The independent secrets of one address or escrow key. */
++struct Secrets {
++    PQSeed node;
++
++    Secrets(const PQSeed& seed, uint32_t chain, uint32_t index)
++    {
++        PQSeed data(seed);
++        data.resize(PqScriptPubKeyMan::SEED_SIZE + 8);
++        WriteBE32(data.data() + PqScriptPubKeyMan::SEED_SIZE, chain);
++        WriteBE32(data.data() + PqScriptPubKeyMan::SEED_SIZE + 4, index);
++        node = Derive("node", data);
++    }
++    CKey Ec() const
++    {
++        PQSeed secret{Derive("schnorr", node)};
++        CKey key;
++        // A hash that is no valid key has probability 2^-128.
++        for (key.Set(secret.begin(), secret.end(), true); !key.IsValid(); key.Set(secret.begin(), secret.end(), true)) {
++            secret = Derive("schnorr", secret);
++        }
++        return key;
++    }
++    PQSeed Ml() const { return Derive("ml-dsa-44", node); }
++    uint256 Nonce() const
++    {
++        const PQSeed nonce{Derive("nonce", node)};
++        return uint256{std::span<const unsigned char>{nonce}};
++    }
++};
++
++/** The 48-byte seed of an SLH-DSA key. */
++PQSeed SlhSeed(const PQSeed& node)
++{
++    PQSeed ret{Derive("slh-dsa-128s/0", node)};
++    const PQSeed more{Derive("slh-dsa-128s/1", node)};
++    ret.insert(ret.end(), more.begin(), more.begin() + 16);
++    return ret;
++}
++
++PQSeed SharedSlhSeed(const PQSeed& seed) { return SlhSeed(Derive("shared", seed)); }
++
++std::vector<unsigned char> PubKeyFromSeed(PQScheme scheme, const PQSeed& seed)
++{
++    std::vector<unsigned char> pubkey;
++    PQSeed seckey(GetPQSchemeInfo(scheme).seckey_size);
++    if (!PQKeyFromSeed(scheme, seed, pubkey, seckey)) throw std::runtime_error("post-quantum key generation failed");
++    return pubkey;
++}
++
++void AddEcKey(const CKey& key, FlatSigningProvider& out)
++{
++    const CPubKey pubkey{key.GetPubKey()};
++    out.pubkeys[pubkey.GetID()] = pubkey;
++    out.keys[pubkey.GetID()] = key;
++}
++} // namespace
++
++uint256 PqScriptPubKeyMan::IDFromSeed(const PQSeed& seed)
++{
++    const PQSeed id{Derive("id", seed)};
++    return uint256{std::span<const unsigned char>{id}};
++}
++
++std::optional<std::string> PqScriptPubKeyMan::GetSeedText() const
++{
++    LOCK(cs_pq);
++    const auto seed{GetSeed()};
++    if (!seed) return std::nullopt;
++    std::vector<unsigned char> data;
++    ConvertBits<8, 5, true>([&](unsigned char c) { data.push_back(c); }, seed->begin(), seed->end());
++    std::string ret{bech32::Encode(bech32::Encoding::BECH32M, SEED_HRP, data)};
++    memory_cleanse(data.data(), data.size());
++    return ret;
++}
++
++std::optional<PQSeed> PqScriptPubKeyMan::ParseSeedText(const std::string& text)
++{
++    auto dec{bech32::Decode(text)};
++    if (dec.encoding != bech32::Encoding::BECH32M || dec.hrp != SEED_HRP) return std::nullopt;
++    PQSeed ret;
++    const bool ok{ConvertBits<5, 8, false>([&](unsigned char c) { ret.push_back(c); }, dec.data.begin(), dec.data.end())};
++    memory_cleanse(dec.data.data(), dec.data.size());
++    if (!ok || ret.size() != SEED_SIZE) return std::nullopt;
++    return ret;
++}
++
++std::optional<PQSeed> PqScriptPubKeyMan::GetSeed() const
++{
++    AssertLockHeld(cs_pq);
++    if (!m_seed.empty()) return m_seed;
++    if (m_crypted_seed.empty() || m_storage.IsLocked()) return std::nullopt;
++    CKeyingMaterial seed;
++    if (!m_storage.WithEncryptionKey([&](const CKeyingMaterial& key) { return DecryptSecret(key, m_crypted_seed, m_id, seed); })) return std::nullopt;
++    if (seed.size() != SEED_SIZE || IDFromSeed(seed) != m_id) return std::nullopt;
++    return seed;
++}
++
++P2MRPolicy PqScriptPubKeyMan::GetPolicy(const PQAddressKey& key) const
++{
++    AssertLockHeld(cs_pq);
++    return P2MRPolicy{.keys = {PQKeyBundle{key.ec, key.ml, m_meta.slh}}, .nonce = key.nonce};
++}
++
++const CScript& PqScriptPubKeyMan::AddKey(Chain chain, PQAddressKey key)
++{
++    AssertLockHeld(cs_pq);
++    const CScript script{GetScriptForP2MR(GetPolicy(key).GetRoot())};
++    m_scripts.emplace(script, std::make_pair(chain, uint32_t(m_keys.at(chain).size())));
++    m_keys.at(chain).push_back(std::move(key));
++    return m_ordered_scripts.emplace_back(script);
++}
++
++void PqScriptPubKeyMan::WriteMeta() const
++{
++    AssertLockHeld(cs_pq);
++    if (!WalletBatch(m_storage.GetDatabase()).WritePQMeta(m_id, m_meta)) {
++        throw std::runtime_error("writing post-quantum wallet data failed");
++    }
++}
++
++void PqScriptPubKeyMan::Setup(WalletBatch& batch, const PQSeed& seed, int64_t creation_time)
++{
++    LOCK(cs_pq);
++    Assert(m_id.IsNull() && seed.size() == SEED_SIZE);
++    m_id = IDFromSeed(seed);
++    m_meta.creation_time = creation_time;
++    m_meta.slh = PubKeyFromSeed(PQScheme::SLHDSA_SHA2_128S, SharedSlhSeed(seed));
++    bool ok{batch.WritePQMeta(m_id, m_meta)};
++    if (m_storage.HasEncryptionKeys()) {
++        ok = ok && m_storage.WithEncryptionKey([&](const CKeyingMaterial& key) { return EncryptSecret(key, seed, m_id, m_crypted_seed); });
++        ok = ok && batch.WriteCryptedPQSeed(m_id, m_crypted_seed);
++    } else {
++        m_seed = seed;
++        ok = ok && batch.WritePQSeed(m_id, seed);
++    }
++    if (!ok || !TopUpWithDB(batch, 0)) throw std::runtime_error("writing the post-quantum seed failed");
++    m_storage.UnsetBlankWalletFlag(batch);
++}
++
++bool PqScriptPubKeyMan::LoadMeta(const uint256& id, const PQWalletMeta& meta)
++{
++    LOCK(cs_pq);
++    if (!m_id.IsNull() || meta.version != PQWalletMeta::VERSION || meta.slh.size() != GetPQSchemeInfo(PQScheme::SLHDSA_SHA2_128S).pubkey_size) return false;
++    m_id = id;
++    m_meta = meta;
++    return true;
++}
++
++bool PqScriptPubKeyMan::LoadSeed(const PQSeed& seed)
++{
++    LOCK(cs_pq);
++    if (seed.size() != SEED_SIZE || IDFromSeed(seed) != m_id) return false;
++    m_seed = seed;
++    return true;
++}
++
++void PqScriptPubKeyMan::LoadCryptedSeed(const std::vector<unsigned char>& crypted)
++{
++    LOCK(cs_pq);
++    m_crypted_seed = crypted;
++}
++
++bool PqScriptPubKeyMan::LoadKey(Chain chain, uint32_t index, PQAddressKey key)
++{
++    LOCK(cs_pq);
++    if (key.ml.size() != GetPQSchemeInfo(PQScheme::MLDSA44).pubkey_size || key.ec.IsNull()) return false;
++    return m_loading.at(chain).emplace(index, std::move(key)).second;
++}
++
++bool PqScriptPubKeyMan::FinishLoad()
++{
++    LOCK(cs_pq);
++    if (m_id.IsNull() || (m_seed.empty() == m_crypted_seed.empty())) return false;
++    for (const Chain chain : {EXTERNAL, INTERNAL}) {
++        auto& keys{m_loading[chain]};
++        // Numbered from zero without gaps
++        if (keys.size() < m_meta.next[chain] || (!keys.empty() && keys.rbegin()->first != keys.size() - 1)) return false;
++        for (auto& [_, key] : keys) AddKey(chain, std::move(key));
++        keys.clear();
++    }
++    m_storage.TopUpCallback(std::set<CScript>(m_ordered_scripts.begin(), m_ordered_scripts.end()), this);
++    return true;
++}
++
++bool PqScriptPubKeyMan::TopUp(unsigned int size)
++{
++    LOCK(cs_pq);
++    WalletBatch batch(m_storage.GetDatabase());
++    if (!batch.TxnBegin()) return false;
++    const bool ok{TopUpWithDB(batch, size)};
++    if (!batch.TxnCommit()) throw std::runtime_error("writing post-quantum addresses failed");
++    return ok;
++}
++
++bool PqScriptPubKeyMan::TopUpWithDB(WalletBatch& batch, unsigned int size)
++{
++    AssertLockHeld(cs_pq);
++    const uint32_t target{size > 0 ? size : uint32_t(std::max<int64_t>(m_keypool_size, 1))};
++    std::optional<PQSeed> seed;
++    std::set<CScript> new_scripts;
++    for (const Chain chain : {EXTERNAL, INTERNAL}) {
++        while (m_keys[chain].size() < size_t{m_meta.next[chain]} + target) {
++            if (!seed && !(seed = GetSeed())) return false;
++            const uint32_t index(m_keys[chain].size());
++            const Secrets secrets{*seed, chain, index};
++            PQAddressKey key{XOnlyPubKey{secrets.Ec().GetPubKey()}, PubKeyFromSeed(PQScheme::MLDSA44, secrets.Ml()), secrets.Nonce()};
++            if (!batch.WritePQKey(m_id, chain, index, key)) throw std::runtime_error("writing a post-quantum address failed");
++            new_scripts.insert(AddKey(chain, std::move(key)));
++        }
++    }
++    if (!new_scripts.empty()) {
++        m_storage.TopUpCallback(new_scripts, this);
++        NotifyCanGetAddressesChanged();
++    }
++    return true;
++}
++
++CTxDestination PqScriptPubKeyMan::GetDestination(Chain chain, uint32_t index) const
++{
++    AssertLockHeld(cs_pq);
++    CTxDestination dest;
++    ExtractDestination(GetScriptForP2MR(GetPolicy(m_keys.at(chain).at(index)).GetRoot()), dest);
++    return dest;
++}
++
++util::Result<CTxDestination> PqScriptPubKeyMan::NextDestination(Chain chain, OutputType type, int64_t& index)
++{
++    AssertLockHeld(cs_pq);
++    if (type != OutputType::BECH32M) return util::Error{_("Error: This chain only has bech32m (post-quantum) addresses.")};
++    TopUp();
++    if (m_meta.next[chain] >= m_keys.at(chain).size()) return util::Error{_("Error: Keypool ran out, please call keypoolrefill first")};
++    index = m_meta.next[chain]++;
++    WriteMeta();
++    return GetDestination(chain, index);
++}
++
++util::Result<CTxDestination> PqScriptPubKeyMan::GetNewDestination(OutputType type)
++{
++    LOCK(cs_pq);
++    int64_t index;
++    return NextDestination(EXTERNAL, type, index);
++}
++
++util::Result<CTxDestination> PqScriptPubKeyMan::GetReservedDestination(OutputType type, bool internal, int64_t& index)
++{
++    LOCK(cs_pq);
++    return NextDestination(internal ? INTERNAL : EXTERNAL, type, index);
++}
++
++void PqScriptPubKeyMan::ReturnDestination(int64_t index, bool internal, const CTxDestination&)
++{
++    LOCK(cs_pq);
++    // Only the last one can be given back.
++    if (uint32_t& next{m_meta.next[internal ? INTERNAL : EXTERNAL]}; int64_t{next} - 1 == index) {
++        --next;
++        WriteMeta();
++    }
++    NotifyCanGetAddressesChanged();
++}
++
++std::vector<WalletDestination> PqScriptPubKeyMan::MarkUnusedAddresses(const CScript& script)
++{
++    LOCK(cs_pq);
++    std::vector<WalletDestination> ret;
++    const auto it{m_scripts.find(script)};
++    if (it == m_scripts.end()) return ret;
++    const auto [chain, index]{it->second};
++    if (index >= m_meta.next[chain]) {
++        while (index >= m_meta.next[chain]) ret.push_back({GetDestination(chain, m_meta.next[chain]++), chain == INTERNAL});
++        WriteMeta();
++    }
++    if (!TopUp()) WalletLogPrintf("%s: Topping up keypool failed (locked wallet)\n", __func__);
++    return ret;
++}
++
++bool PqScriptPubKeyMan::IsMine(const CScript& script) const
++{
++    LOCK(cs_pq);
++    return m_scripts.contains(script);
++}
++
++bool PqScriptPubKeyMan::CheckDecryptionKey(const CKeyingMaterial& master_key)
++{
++    LOCK(cs_pq);
++    if (m_crypted_seed.empty()) return false;
++    CKeyingMaterial seed;
++    return DecryptSecret(master_key, m_crypted_seed, m_id, seed) && seed.size() == SEED_SIZE && IDFromSeed(seed) == m_id;
++}
++
++bool PqScriptPubKeyMan::Encrypt(const CKeyingMaterial& master_key, WalletBatch* batch)
++{
++    LOCK(cs_pq);
++    if (!m_crypted_seed.empty() || m_seed.empty()) return false;
++    if (!EncryptSecret(master_key, m_seed, m_id, m_crypted_seed)) return false;
++    if (!batch->WriteCryptedPQSeed(m_id, m_crypted_seed)) return false;
++    m_seed.clear();
++    m_seed.shrink_to_fit();
++    return true;
++}
++
++bool PqScriptPubKeyMan::CanGetAddresses(bool internal) const
++{
++    LOCK(cs_pq);
++    const Chain chain{internal ? INTERNAL : EXTERNAL};
++    return HavePrivateKeys() || m_meta.next[chain] < m_keys[chain].size();
++}
++
++bool PqScriptPubKeyMan::HavePrivateKeys() const
++{
++    LOCK(cs_pq);
++    return !m_seed.empty() || !m_crypted_seed.empty();
++}
++
++bool PqScriptPubKeyMan::HaveCryptedKeys() const
++{
++    LOCK(cs_pq);
++    return !m_crypted_seed.empty();
++}
++
++unsigned int PqScriptPubKeyMan::GetKeyPoolSize() const
++{
++    LOCK(cs_pq);
++    return m_keys[EXTERNAL].size() - m_meta.next[EXTERNAL];
++}
++
++int64_t PqScriptPubKeyMan::GetTimeFirstKey() const
++{
++    LOCK(cs_pq);
++    return m_meta.creation_time;
++}
++
++std::unique_ptr<CKeyMetadata> PqScriptPubKeyMan::GetMetadata(const CTxDestination& dest) const
++{
++    LOCK(cs_pq);
++    if (!m_scripts.contains(GetScriptForDestination(dest))) return nullptr;
++    auto ret{std::make_unique<CKeyMetadata>()};
++    ret->nCreateTime = m_meta.creation_time;
++    return ret;
++}
++
++uint256 PqScriptPubKeyMan::GetID() const
++{
++    LOCK(cs_pq);
++    return m_id;
++}
++
++std::unordered_set<CScript, SaltedSipHasher> PqScriptPubKeyMan::GetScriptPubKeys() const
++{
++    LOCK(cs_pq);
++    return {m_ordered_scripts.begin(), m_ordered_scripts.end()};
++}
++
++std::vector<CScript> PqScriptPubKeyMan::GetScriptPubKeysFrom(size_t from) const
++{
++    LOCK(cs_pq);
++    if (from >= m_ordered_scripts.size()) return {};
++    return {m_ordered_scripts.begin() + from, m_ordered_scripts.end()};
++}
++
++const PQKeyBundle& PqScriptPubKeyMan::GetPartyBundle(const PQSeed& seed, uint32_t index) const
++{
++    AssertLockHeld(cs_pq);
++    if (const auto it{m_party_bundles.find(index)}; it != m_party_bundles.end()) return it->second;
++    const Secrets secrets{seed, PARTY, index};
++    return m_party_bundles[index] = PQKeyBundle{
++        XOnlyPubKey{secrets.Ec().GetPubKey()},
++        PubKeyFromSeed(PQScheme::MLDSA44, secrets.Ml()),
++        PubKeyFromSeed(PQScheme::SLHDSA_SHA2_128S, SlhSeed(secrets.node))};
++}
++
++util::Result<PQKeyBundle> PqScriptPubKeyMan::GetNewPartyKey()
++{
++    LOCK(cs_pq);
++    const auto seed{GetSeed()};
++    if (!seed) return util::Error{_("Error: Please enter the wallet passphrase with walletpassphrase first.")};
++    const PQKeyBundle ret{GetPartyBundle(*seed, m_meta.next[PARTY]++)};
++    WriteMeta();
++    return ret;
++}
++
++void PqScriptPubKeyMan::AddPartyKeys(const P2MRLeaves& leaves, FlatSigningProvider& out) const
++{
++    LOCK(cs_pq);
++    std::set<XOnlyPubKey> wanted;
++    for (const auto& [script, _] : leaves) {
++        if (const auto leaf{ParseP2MRLeaf(script)}) {
++            for (const auto& check : leaf->checks) {
++                if (!check.scheme) wanted.emplace(check.pubkey);
++            }
++        }
++    }
++    if (wanted.empty()) return;
++    const auto seed{GetSeed()};
++    if (!seed) return;
++    for (const uint32_t end{m_meta.next[PARTY] + uint32_t(std::max<int64_t>(m_keypool_size, 1))}; m_party_end < end; ++m_party_end) {
++        m_party_index.emplace(XOnlyPubKey{Secrets{*seed, PARTY, m_party_end}.Ec().GetPubKey()}, m_party_end);
++    }
++    for (const XOnlyPubKey& ec : wanted) {
++        const auto it{m_party_index.find(ec)};
++        if (it == m_party_index.end()) continue;
++        if (it->second >= m_meta.next[PARTY]) {
++            // Handed out before this wallet was restored from its seed.
++            m_meta.next[PARTY] = it->second + 1;
++            WriteMeta();
++        }
++        const Secrets secrets{*seed, PARTY, it->second};
++        const PQKeyBundle& bundle{GetPartyBundle(*seed, it->second)};
++        AddEcKey(secrets.Ec(), out);
++        out.pq_seeds[bundle.ml] = secrets.Ml();
++        out.pq_seeds[bundle.slh] = SlhSeed(secrets.node);
++    }
++}
++
++std::unique_ptr<FlatSigningProvider> PqScriptPubKeyMan::GetSigningProvider(const CScript& script, bool include_private) const
++{
++    LOCK(cs_pq);
++    const auto it{m_scripts.find(script)};
++    if (it == m_scripts.end()) return nullptr;
++    const auto [chain, index]{it->second};
++    const PQAddressKey& key{m_keys.at(chain).at(index)};
++    auto out{std::make_unique<FlatSigningProvider>()};
++    out->p2mr_policies.emplace(*Assert(GetP2MRRoot(script)), GetPolicy(key));
++    if (include_private) {
++        if (const auto seed{GetSeed()}) {
++            const Secrets secrets{*seed, chain, index};
++            AddEcKey(secrets.Ec(), *out);
++            out->pq_seeds[key.ml] = secrets.Ml();
++            out->pq_seeds[m_meta.slh] = SharedSlhSeed(*seed);
++        }
++    }
++    return out;
++}
++
++std::unique_ptr<SigningProvider> PqScriptPubKeyMan::GetSolvingProvider(const CScript& script) const
++{
++    return GetSigningProvider(script, /*include_private=*/false);
++}
++
++bool PqScriptPubKeyMan::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors) const
++{
++    FlatSigningProvider keys;
++    for (const auto& [_, coin] : coins) {
++        if (auto coin_keys{GetSigningProvider(coin.out.scriptPubKey, /*include_private=*/true)}) keys.Merge(std::move(*coin_keys));
++    }
++    return ::SignTransaction(tx, &keys, coins, sighash, input_errors);
++}
++
++std::optional<PSBTError> PqScriptPubKeyMan::FillPSBT(PartiallySignedTransaction& psbt, const PrecomputedTransactionData& txdata, std::optional<int> sighash_type, bool sign, bool, int* n_signed, bool finalize) const
++{
++    if (n_signed) *n_signed = 0;
++    for (unsigned int i = 0; i < psbt.tx->vin.size(); ++i) {
++        PSBTInput& input{psbt.inputs.at(i)};
++        CTxOut utxo;
++        if (PSBTInputSigned(input)) continue;
++        if (input.non_witness_utxo && psbt.tx->vin[i].prevout.n >= input.non_witness_utxo->vout.size()) return PSBTError::MISSING_INPUTS;
++        if (!psbt.GetInputUTXO(utxo, i)) continue;
++
++        std::unique_ptr<FlatSigningProvider> keys{GetSigningProvider(utxo.scriptPubKey, /*include_private=*/sign)};
++        if (!keys) {
++            // An escrow is not our address, but may need our signature.
++            keys = std::make_unique<FlatSigningProvider>();
++            if (sign) AddPartyKeys(input.m_p2mr_leaves, *keys);
++        }
++        const PSBTError res{SignPSBTInput(HidingSigningProvider(keys.get(), /*hide_secret=*/!sign, /*hide_origin=*/true), psbt, i, &txdata, sighash_type, nullptr, finalize)};
++        if (res != PSBTError::OK && res != PSBTError::INCOMPLETE) return res;
++        if (n_signed && (PSBTInputSigned(input) || !sign)) ++*n_signed;
++    }
++    return {};
++}
++} // namespace wallet
+diff --git a/src/wallet/pqspkm.h b/src/wallet/pqspkm.h
+new file mode 100644
+index 0000000..3a6f9b6
+--- /dev/null
++++ b/src/wallet/pqspkm.h
+@@ -0,0 +1,148 @@
++// Copyright (c) 2026 The coinlab developers
++// Distributed under the MIT software license, see the accompanying
++// file COPYING or http://www.opensource.org/licenses/mit-license.php.
++
++#ifndef BITCOIN_WALLET_PQSPKM_H
++#define BITCOIN_WALLET_PQSPKM_H
++
++#include <script/p2mr.h>
++#include <serialize.h>
++#include <sync.h>
++#include <util/hasher.h>
++#include <wallet/scriptpubkeyman.h>
++
++#include <array>
++#include <cstdint>
++#include <map>
++#include <memory>
++#include <optional>
++#include <string>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++namespace wallet {
++
++/** Public data of one wallet address. The SLH-DSA key is shared by all addresses of a wallet, because
++ *  making one takes a tenth of a second. */
++struct PQAddressKey {
++    XOnlyPubKey ec;
++    std::vector<unsigned char> ml;
++    uint256 nonce;
++
++    SERIALIZE_METHODS(PQAddressKey, obj) { READWRITE(obj.ec, obj.ml, obj.nonce); }
++};
++
++struct PQWalletMeta {
++    static constexpr uint32_t VERSION{1};
++
++    uint32_t version{VERSION};
++    int64_t creation_time{0};
++    std::vector<unsigned char> slh;
++    std::array<uint32_t, 3> next{}; //!< first unused index of each chain
++
++    SERIALIZE_METHODS(PQWalletMeta, obj) { READWRITE(obj.version, obj.creation_time, obj.slh, obj.next[0], obj.next[1], obj.next[2]); }
++};
++
++/** The keys of a post-quantum chain wallet: everything from one 32-byte seed, by hashing only.
++ *
++ *  BIP32 is not used on purpose. Its unhardened steps are elliptic curve arithmetic, so whoever can break
++ *  elliptic curves gets every private key from one public key and the chain code. Here a key says nothing
++ *  about any other key or about the seed.
++ *
++ *  The public data of addresses is stored in the clear, as descriptor wallets do, so that a locked
++ *  wallet can still watch, estimate fees and prepare transactions. */
++class PqScriptPubKeyMan : public ScriptPubKeyMan
++{
++public:
++    enum Chain : uint32_t {
++        EXTERNAL = 0, //!< receiving addresses
++        INTERNAL = 1, //!< change
++        PARTY = 2,    //!< keys handed out for escrow outputs. No scripts of our own, so no pool.
++        CHAINS = 3,
++    };
++    static constexpr size_t SEED_SIZE{32};
++
++    PqScriptPubKeyMan(WalletStorage& storage, int64_t keypool_size) : ScriptPubKeyMan(storage), m_keypool_size(keypool_size) {}
++
++    /** Start with this seed and store everything. The wallet must be unlocked. */
++    void Setup(WalletBatch& batch, const PQSeed& seed, int64_t creation_time);
++
++    // Used by walletdb
++    bool LoadMeta(const uint256& id, const PQWalletMeta& meta);
++    bool LoadSeed(const PQSeed& seed);
++    void LoadCryptedSeed(const std::vector<unsigned char>& crypted);
++    bool LoadKey(Chain chain, uint32_t index, PQAddressKey key);
++    /** False if records are missing. */
++    bool FinishLoad();
++
++    /** The seed as text with a checksum. nullopt if locked. */
++    std::optional<std::string> GetSeedText() const;
++    static std::optional<PQSeed> ParseSeedText(const std::string& text);
++    static uint256 IDFromSeed(const PQSeed& seed);
++
++    /** A fresh key bundle for an escrow. */
++    util::Result<PQKeyBundle> GetNewPartyKey();
++
++    /** Scripts in the order they were added, starting with number `from`. */
++    std::vector<CScript> GetScriptPubKeysFrom(size_t from) const;
++
++    util::Result<CTxDestination> GetNewDestination(OutputType type) override;
++    bool IsMine(const CScript& script) const override;
++    bool CheckDecryptionKey(const CKeyingMaterial& master_key) override;
++    bool Encrypt(const CKeyingMaterial& master_key, WalletBatch* batch) override;
++    util::Result<CTxDestination> GetReservedDestination(OutputType type, bool internal, int64_t& index) override;
++    void ReturnDestination(int64_t index, bool internal, const CTxDestination& addr) override;
++    bool TopUp(unsigned int size = 0) override;
++    std::vector<WalletDestination> MarkUnusedAddresses(const CScript& script) override;
++    bool IsHDEnabled() const override { return true; }
++    bool ServesBothChains() const override { return true; }
++    bool CanGetAddresses(bool internal = false) const override;
++    bool HavePrivateKeys() const override;
++    bool HaveCryptedKeys() const override;
++    unsigned int GetKeyPoolSize() const override;
++    int64_t GetTimeFirstKey() const override;
++    std::unique_ptr<CKeyMetadata> GetMetadata(const CTxDestination& dest) const override;
++    std::unique_ptr<SigningProvider> GetSolvingProvider(const CScript& script) const override;
++    bool CanProvide(const CScript& script, SignatureData& sigdata) override { return IsMine(script); }
++    bool SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors) const override;
++    std::optional<common::PSBTError> FillPSBT(PartiallySignedTransaction& psbt, const PrecomputedTransactionData& txdata, std::optional<int> sighash_type = std::nullopt, bool sign = true, bool bip32derivs = false, int* n_signed = nullptr, bool finalize = true) const override;
++    uint256 GetID() const override;
++    std::unordered_set<CScript, SaltedSipHasher> GetScriptPubKeys() const override;
++
++private:
++    mutable RecursiveMutex cs_pq;
++    const int64_t m_keypool_size;
++
++    uint256 m_id GUARDED_BY(cs_pq);
++    mutable PQWalletMeta m_meta GUARDED_BY(cs_pq);
++    PQSeed m_seed GUARDED_BY(cs_pq); //!< empty if encrypted
++    std::vector<unsigned char> m_crypted_seed GUARDED_BY(cs_pq);
++
++    std::array<std::vector<PQAddressKey>, 2> m_keys GUARDED_BY(cs_pq); //!< EXTERNAL and INTERNAL
++    std::array<std::map<uint32_t, PQAddressKey>, 2> m_loading GUARDED_BY(cs_pq); //!< only between LoadKey and FinishLoad
++    std::unordered_map<CScript, std::pair<Chain, uint32_t>, SaltedSipHasher> m_scripts GUARDED_BY(cs_pq);
++    std::vector<CScript> m_ordered_scripts GUARDED_BY(cs_pq);
++
++    /** Escrow keys by their Schnorr key. Filled on first use, so a wallet restored from its seed finds them too. */
++    mutable std::map<XOnlyPubKey, uint32_t> m_party_index GUARDED_BY(cs_pq);
++    mutable uint32_t m_party_end GUARDED_BY(cs_pq){0};
++    mutable std::map<uint32_t, PQKeyBundle> m_party_bundles GUARDED_BY(cs_pq);
++
++    std::optional<PQSeed> GetSeed() const EXCLUSIVE_LOCKS_REQUIRED(cs_pq);
++    P2MRPolicy GetPolicy(const PQAddressKey& key) const EXCLUSIVE_LOCKS_REQUIRED(cs_pq);
++    CTxDestination GetDestination(Chain chain, uint32_t index) const EXCLUSIVE_LOCKS_REQUIRED(cs_pq);
++    const CScript& AddKey(Chain chain, PQAddressKey key) EXCLUSIVE_LOCKS_REQUIRED(cs_pq);
++    bool TopUpWithDB(WalletBatch& batch, unsigned int size) EXCLUSIVE_LOCKS_REQUIRED(cs_pq);
++    void WriteMeta() const EXCLUSIVE_LOCKS_REQUIRED(cs_pq);
++    util::Result<CTxDestination> NextDestination(Chain chain, OutputType type, int64_t& index) EXCLUSIVE_LOCKS_REQUIRED(cs_pq);
++    const PQKeyBundle& GetPartyBundle(const PQSeed& seed, uint32_t index) const EXCLUSIVE_LOCKS_REQUIRED(cs_pq);
++
++    std::unique_ptr<FlatSigningProvider> GetSigningProvider(const CScript& script, bool include_private) const;
++    /** Add the secrets of every escrow key of ours in these leaves. */
++    void AddPartyKeys(const P2MRLeaves& leaves, FlatSigningProvider& out) const;
++};
++
++} // namespace wallet
++
++#endif // BITCOIN_WALLET_PQSPKM_H
+diff --git a/src/wallet/rpc/backup.cpp b/src/wallet/rpc/backup.cpp
+index 9b70f5b..1f23b2f 100644
+--- a/src/wallet/rpc/backup.cpp
++++ b/src/wallet/rpc/backup.cpp
+@@ -3,6 +3,7 @@
+ // file COPYING or http://www.opensource.org/licenses/mit-license.php.
+ 
+ #include <chain.h>
++#include <chainparams.h>
+ #include <clientversion.h>
+ #include <core_io.h>
+ #include <hash.h>
+@@ -12,6 +13,7 @@
+ #include <node/types.h>
+ #include <rpc/util.h>
+ #include <script/descriptor.h>
++#include <script/p2mr.h>
+ #include <script/script.h>
+ #include <script/solver.h>
+ #include <sync.h>
+@@ -24,6 +26,7 @@
+ #include <wallet/rpc/util.h>
+ #include <wallet/wallet.h>
+ 
++#include <algorithm>
+ #include <cstdint>
+ #include <fstream>
+ #include <tuple>
+@@ -238,6 +241,9 @@ static UniValue ProcessDescriptorImport(CWallet& wallet, const UniValue& data, c
+             if (!parsed_desc->Expand(0, keys, scripts, expand_keys)) {
+                 throw JSONRPCError(RPC_WALLET_ERROR, "Cannot expand descriptor. Probably because of hardened derivations without private keys provided");
+             }
++            if (Params().GetConsensus().fPostQuantum && !std::ranges::all_of(scripts, [](const CScript& script) { return GetP2MRRoot(script).has_value(); })) {
++                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "This chain only has post-quantum (P2MR) outputs");
++            }
+             parsed_desc->ExpandPrivate(0, keys, expand_keys);
+ 
+             for (const auto& w : parsed_desc->Warnings()) {
+@@ -520,6 +526,7 @@ RPCHelpMan listdescriptors()
+     std::vector<WalletDescInfo> wallet_descriptors;
+     for (const auto& spk_man : wallet->GetAllScriptPubKeyMans()) {
+         const auto desc_spk_man = dynamic_cast<DescriptorScriptPubKeyMan*>(spk_man);
++        if (spk_man->ServesBothChains()) continue; // see exportpqseed
+         if (!desc_spk_man) {
+             throw JSONRPCError(RPC_WALLET_ERROR, "Unexpected ScriptPubKey manager type.");
+         }
+diff --git a/src/wallet/rpc/pq.cpp b/src/wallet/rpc/pq.cpp
+new file mode 100644
+index 0000000..8fcaabc
+--- /dev/null
++++ b/src/wallet/rpc/pq.cpp
+@@ -0,0 +1,130 @@
++// Copyright (c) 2026 The coinlab developers
++// Distributed under the MIT software license, see the accompanying
++// file COPYING or http://www.opensource.org/licenses/mit-license.php.
++
++#include <chainparams.h>
++#include <interfaces/chain.h>
++#include <node/types.h>
++#include <rpc/util.h>
++#include <univalue.h>
++#include <wallet/pqspkm.h>
++#include <wallet/rpc/util.h>
++#include <wallet/wallet.h>
++#include <wallet/walletdb.h>
++
++namespace wallet {
++static PqScriptPubKeyMan& EnsurePqKeys(const CWallet& wallet) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
++{
++    PqScriptPubKeyMan* ret{wallet.GetPqScriptPubKeyMan()};
++    if (!ret) throw JSONRPCError(RPC_WALLET_ERROR, "This wallet has no post-quantum keys");
++    return *ret;
++}
++
++RPCHelpMan exportpqseed()
++{
++    return RPCHelpMan{
++        "exportpqseed",
++        "Show the seed of this wallet. Every address and escrow key comes from it, so it alone restores all coins\n"
++        "with importpqseed. Whoever sees it can spend them.\n",
++        {},
++        RPCResult{
++            RPCResult::Type::OBJ, "", "",
++            {
++                {RPCResult::Type::STR, "seed", "The seed, with a checksum"},
++                {RPCResult::Type::NUM_TIME, "timestamp", "When the first key was made. Give it to importpqseed to shorten the search."},
++            }},
++        RPCExamples{HelpExampleCli("exportpqseed", "") + HelpExampleRpc("exportpqseed", "")},
++        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
++        {
++            const std::shared_ptr<const CWallet> wallet{GetWalletForJSONRPCRequest(request)};
++            if (!wallet) return UniValue::VNULL;
++            LOCK(wallet->cs_wallet);
++            EnsureWalletIsUnlocked(*wallet);
++            const PqScriptPubKeyMan& spkm{EnsurePqKeys(*wallet)};
++            const auto seed{spkm.GetSeedText()};
++            if (!seed) throw JSONRPCError(RPC_WALLET_ERROR, "The seed could not be read");
++            UniValue ret(UniValue::VOBJ);
++            ret.pushKV("seed", *seed);
++            ret.pushKV("timestamp", spkm.GetTimeFirstKey());
++            return ret;
++        },
++    };
++}
++
++RPCHelpMan getnewpqkey()
++{
++    return RPCHelpMan{
++        "getnewpqkey",
++        "Make the public keys of one party of a qescrow() descriptor. This wallet can then sign for it.\n",
++        {},
++        RPCResult{RPCResult::Type::STR_HEX, "", "Schnorr, ML-DSA-44 and SLH-DSA-SHA2-128s public keys, 1376 bytes together"},
++        RPCExamples{HelpExampleCli("getnewpqkey", "") + HelpExampleRpc("getnewpqkey", "")},
++        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
++        {
++            const std::shared_ptr<CWallet> wallet{GetWalletForJSONRPCRequest(request)};
++            if (!wallet) return UniValue::VNULL;
++            LOCK(wallet->cs_wallet);
++            EnsureWalletIsUnlocked(*wallet);
++            const auto key{EnsurePqKeys(*wallet).GetNewPartyKey()};
++            if (!key) throw JSONRPCError(RPC_WALLET_ERROR, util::ErrorString(key).original);
++            return key->ToString();
++        },
++    };
++}
++
++RPCHelpMan importpqseed()
++{
++    return RPCHelpMan{
++        "importpqseed",
++        "Restore a wallet from the seed shown by exportpqseed, and look for its coins in the block chain.\n"
++        "The wallet must have been made with blank=true. Labels and notes are not part of the seed.\n",
++        {
++            {"seed", RPCArg::Type::STR, RPCArg::Optional::NO, "The seed"},
++            {"timestamp", RPCArg::Type::NUM, RPCArg::Default{0}, "When the first key of the wallet was made, in " + UNIX_EPOCH_TIME + ". 0 searches the whole block chain."},
++        },
++        RPCResult{
++            RPCResult::Type::OBJ, "", "",
++            {
++                {RPCResult::Type::BOOL, "complete", "False if some blocks could not be searched, because they were pruned"},
++            }},
++        RPCExamples{HelpExampleCli("importpqseed", "\"qgtmseed1...\" 1797500000")},
++        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
++        {
++            const std::shared_ptr<CWallet> wallet{GetWalletForJSONRPCRequest(request)};
++            if (!wallet) return UniValue::VNULL;
++
++            wallet->BlockUntilSyncedToCurrentChain();
++            WalletRescanReserver reserver(*wallet);
++            if (!reserver.reserve(/*with_passphrase=*/true)) {
++                throw JSONRPCError(RPC_WALLET_ERROR, "Wallet is currently rescanning. Abort existing rescan or wait.");
++            }
++            // The passphrase is needed to derive more addresses while searching.
++            LOCK(wallet->m_relock_mutex);
++
++            const auto seed{PqScriptPubKeyMan::ParseSeedText(request.params[0].get_str())};
++            if (!seed) throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Not a valid seed. Check for typing errors.");
++            const int64_t timestamp{request.params[1].isNull() ? 0 : request.params[1].getInt<int64_t>()};
++            if (timestamp < 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid timestamp");
++            {
++                LOCK(wallet->cs_wallet);
++                if (!Params().GetConsensus().fPostQuantum) throw JSONRPCError(RPC_WALLET_ERROR, "This is not a post-quantum chain");
++                if (wallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) throw JSONRPCError(RPC_WALLET_ERROR, "This wallet has private keys disabled");
++                if (!wallet->GetAllScriptPubKeyMans().empty()) throw JSONRPCError(RPC_WALLET_ERROR, "This wallet already has keys. Create one with blank=true.");
++                EnsureWalletIsUnlocked(*wallet);
++                if (!RunWithinTxn(wallet->GetDatabase(), "import post-quantum seed", [&](WalletBatch& batch) EXCLUSIVE_LOCKS_REQUIRED(wallet->cs_wallet) {
++                        wallet->SetupPqScriptPubKeyMan(batch, *seed, std::max<int64_t>(timestamp, 1));
++                        return true;
++                    })) throw JSONRPCError(RPC_WALLET_ERROR, "The seed could not be stored");
++                wallet->ConnectScriptPubKeyManNotifiers();
++                wallet->RefreshAllTXOs();
++            }
++            const int64_t scanned{wallet->RescanFromTime(timestamp, reserver, /*update=*/true)};
++            wallet->ResubmitWalletTransactions(node::TxBroadcast::MEMPOOL_NO_BROADCAST, /*force=*/true);
++            if (wallet->IsAbortingRescan()) throw JSONRPCError(RPC_MISC_ERROR, "Rescan aborted by user.");
++            UniValue ret(UniValue::VOBJ);
++            ret.pushKV("complete", scanned <= timestamp);
++            return ret;
++        },
++    };
++}
++} // namespace wallet
+diff --git a/src/wallet/rpc/wallet.cpp b/src/wallet/rpc/wallet.cpp
+index 9ce2749..dc5031b 100644
+--- a/src/wallet/rpc/wallet.cpp
++++ b/src/wallet/rpc/wallet.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <bitcoin-build-config.h> // IWYU pragma: keep
+ 
++#include <chainparams.h>
+ #include <core_io.h>
+ #include <key_io.h>
+ #include <rpc/server.h>
+@@ -695,7 +696,7 @@ RPCHelpMan gethdkeys()
+             std::map<CExtPubKey, CExtKey> wallet_xprvs;
+             for (auto* spkm : spkms) {
+                 auto* desc_spkm{dynamic_cast<DescriptorScriptPubKeyMan*>(spkm)};
+-                CHECK_NONFATAL(desc_spkm);
++                if (!desc_spkm) continue; // post-quantum keys are not derived with BIP32
+                 LOCK(desc_spkm->cs_desc_man);
+                 WalletDescriptor w_desc = desc_spkm->GetWalletDescriptor();
+ 
+@@ -789,6 +790,10 @@ static RPCHelpMan createwalletdescriptor()
+                 internals.push_back(internal_only.get_bool());
+             }
+ 
++            if (Params().GetConsensus().fPostQuantum) {
++                throw JSONRPCError(RPC_WALLET_ERROR, "Wallets of this chain have one post-quantum seed and no HD key descriptors");
++            }
++
+             LOCK(pwallet->cs_wallet);
+             EnsureWalletIsUnlocked(*pwallet);
+ 
+@@ -861,6 +866,11 @@ RPCHelpMan listdescriptors();
+ RPCHelpMan backupwallet();
+ RPCHelpMan restorewallet();
+ 
++// post-quantum keys
++RPCHelpMan exportpqseed();
++RPCHelpMan getnewpqkey();
++RPCHelpMan importpqseed();
++
+ // coins
+ RPCHelpMan getreceivedbyaddress();
+ RPCHelpMan getreceivedbylabel();
+@@ -914,11 +924,13 @@ std::span<const CRPCCommand> GetWalletRPCCommands()
+         {"wallet", &createwalletdescriptor},
+         {"wallet", &restorewallet},
+         {"wallet", &encryptwallet},
++        {"wallet", &exportpqseed},
+         {"wallet", &getaddressesbylabel},
+         {"wallet", &getaddressinfo},
+         {"wallet", &getbalance},
+         {"wallet", &gethdkeys},
+         {"wallet", &getnewaddress},
++        {"wallet", &getnewpqkey},
+         {"wallet", &getrawchangeaddress},
+         {"wallet", &getreceivedbyaddress},
+         {"wallet", &getreceivedbylabel},
+@@ -926,6 +938,7 @@ std::span<const CRPCCommand> GetWalletRPCCommands()
+         {"wallet", &getbalances},
+         {"wallet", &getwalletinfo},
+         {"wallet", &importdescriptors},
++        {"wallet", &importpqseed},
+         {"wallet", &importprunedfunds},
+         {"wallet", &keypoolrefill},
+         {"wallet", &listaddressgroupings},
+diff --git a/src/wallet/scriptpubkeyman.h b/src/wallet/scriptpubkeyman.h
+index 00dd6ee..1fb4696 100644
+--- a/src/wallet/scriptpubkeyman.h
++++ b/src/wallet/scriptpubkeyman.h
+@@ -111,6 +111,9 @@ public:
+      */
+     virtual std::vector<WalletDestination> MarkUnusedAddresses(const CScript& script) { return {}; }
+ 
++    /** Whether one manager is active for both receiving and change addresses of a type. */
++    virtual bool ServesBothChains() const { return false; }
++
+     /* Returns true if HD is enabled */
+     virtual bool IsHDEnabled() const { return false; }
+ 
+diff --git a/src/wallet/test/CMakeLists.txt b/src/wallet/test/CMakeLists.txt
+index 524c721..c621c8f 100644
+--- a/src/wallet/test/CMakeLists.txt
++++ b/src/wallet/test/CMakeLists.txt
+@@ -15,6 +15,7 @@ target_sources(test_bitcoin
+     group_outputs_tests.cpp
+     init_tests.cpp
+     ismine_tests.cpp
++    pq_wallet_tests.cpp
+     psbt_wallet_tests.cpp
+     scriptpubkeyman_tests.cpp
+     spend_tests.cpp
+diff --git a/src/wallet/test/pq_wallet_tests.cpp b/src/wallet/test/pq_wallet_tests.cpp
+new file mode 100644
+index 0000000..07c4946
+--- /dev/null
++++ b/src/wallet/test/pq_wallet_tests.cpp
+@@ -0,0 +1,251 @@
++// Copyright (c) 2026 The coinlab developers
++// Distributed under the MIT software license, see the accompanying
++// file COPYING or http://www.opensource.org/licenses/mit-license.php.
++
++#include <key_io.h>
++#include <psbt.h>
++#include <script/descriptor.h>
++#include <script/interpreter.h>
++#include <script/p2mr.h>
++#include <script/sign.h>
++#include <script/signingprovider.h>
++#include <streams.h>
++#include <test/util/setup_common.h>
++#include <util/strencodings.h>
++#include <wallet/pqspkm.h>
++
++#include <boost/test/unit_test.hpp>
++
++#include <bit>
++
++namespace wallet {
++namespace {
++struct Party {
++    CKey ec;
++    PQSeed ml, slh;
++    PQKeyBundle pub;
++
++    explicit Party(unsigned char n) : ml(32, n), slh(48, n)
++    {
++        const std::vector<unsigned char> secret(32, n);
++        ec.Set(secret.begin(), secret.end(), true);
++        pub.ec = XOnlyPubKey{ec.GetPubKey()};
++        PQSeed seckey(GetPQSchemeInfo(PQScheme::MLDSA44).seckey_size);
++        BOOST_REQUIRE(PQKeyFromSeed(PQScheme::MLDSA44, ml, pub.ml, seckey));
++        seckey.resize(GetPQSchemeInfo(PQScheme::SLHDSA_SHA2_128S).seckey_size);
++        BOOST_REQUIRE(PQKeyFromSeed(PQScheme::SLHDSA_SHA2_128S, slh, pub.slh, seckey));
++    }
++    void AddTo(FlatSigningProvider& out) const
++    {
++        const CPubKey key{ec.GetPubKey()};
++        out.pubkeys[key.GetID()] = key;
++        out.keys[key.GetID()] = ec;
++        out.pq_seeds[pub.ml] = ml;
++        out.pq_seeds[pub.slh] = slh;
++    }
++};
++
++struct EmergencyPath {
++    EmergencyPath() { g_pq_emergency_path = true; }
++    ~EmergencyPath() { g_pq_emergency_path = false; }
++};
++
++/** Sign input 0, which spends script. Returns the stack, empty if incomplete. */
++std::vector<std::vector<unsigned char>> Sign(const CScript& script, const FlatSigningProvider& keys, uint32_t locktime = 0)
++{
++    CMutableTransaction tx;
++    tx.nLockTime = locktime;
++    tx.vin.emplace_back(Txid::FromUint256(uint256::ONE), 0);
++    tx.vin[0].nSequence = CTxIn::SEQUENCE_FINAL - 1;
++    tx.vout.emplace_back(1000, script);
++    PrecomputedTransactionData txdata;
++    txdata.Init(tx, {CTxOut(2000, script)}, /*force=*/true);
++    SignatureData sigdata;
++    // ProduceSignature runs the interpreter with the rules of the chain before it says yes.
++    if (!ProduceSignature(keys, MutableTransactionSignatureCreator(tx, 0, 2000, &txdata, SIGHASH_DEFAULT), script, sigdata)) return {};
++    return sigdata.scriptWitness.stack;
++}
++
++int64_t WitnessSize(const std::vector<std::vector<unsigned char>>& stack) { return GetSerializeSize(stack) - 1; }
++} // namespace
++
++BOOST_FIXTURE_TEST_SUITE(pq_wallet_tests, BasicTestingSetup)
++
++BOOST_AUTO_TEST_CASE(single_key)
++{
++    const Party owner{1}, other{2};
++    const P2MRPolicy policy{.keys = {owner.pub}, .nonce = uint256::ONE};
++    const CScript script{GetScriptForP2MR(policy.GetRoot())};
++    BOOST_CHECK(GetP2MRRoot(script) == policy.GetRoot());
++    for (const auto& [leaf, control] : policy.GetLeaves()) {
++        BOOST_CHECK(CheckP2MRLeaf(policy.GetRoot(), leaf, control));
++        BOOST_CHECK(!CheckP2MRLeaf(uint256::ONE, leaf, control));
++    }
++
++    FlatSigningProvider keys;
++    BOOST_CHECK(Sign(script, keys).empty());
++    other.AddTo(keys);
++    keys.p2mr_policies.emplace(policy.GetRoot(), policy);
++    BOOST_CHECK(Sign(script, keys).empty());
++    owner.AddTo(keys);
++    const auto day{Sign(script, keys)};
++    BOOST_REQUIRE_EQUAL(day.size(), 4U);
++    BOOST_CHECK_EQUAL(WitnessSize(day), policy.MaxSatisfactionWeight(false));
++    {
++        EmergencyPath on;
++        const auto night{Sign(script, keys)};
++        BOOST_REQUIRE_EQUAL(night.size(), 3U);
++        BOOST_CHECK_EQUAL(WitnessSize(night), policy.MaxSatisfactionWeight(true));
++    }
++    // Both halves of the everyday leaf are needed.
++    keys.pq_seeds.erase(owner.pub.ml);
++    BOOST_CHECK(Sign(script, keys).empty());
++}
++
++BOOST_AUTO_TEST_CASE(escrow)
++{
++    const std::vector<Party> parties{Party{1}, Party{2}, Party{3}, Party{4}};
++    P2MRPolicy policy;
++    for (const auto& party : parties) policy.keys.push_back(party.pub);
++    policy.height = 500;
++    const CScript script{GetScriptForP2MR(policy.GetRoot())};
++    BOOST_CHECK_EQUAL(policy.GetLeaves().size(), 8U);
++
++    for (const bool emergency : {false, true}) {
++        std::optional<EmergencyPath> path;
++        if (emergency) path.emplace();
++        for (int mask{0}; mask < 16; ++mask) {
++            FlatSigningProvider keys;
++            keys.p2mr_policies.emplace(policy.GetRoot(), policy);
++            for (int i{0}; i < 4; ++i) {
++                if (mask >> i & 1) parties[i].AddTo(keys);
++            }
++            const bool two{std::popcount(unsigned(mask & 7)) >= 2}, refund{(mask & 8) != 0};
++            const auto before{Sign(script, keys, 499)}, after{Sign(script, keys, 500)};
++            BOOST_CHECK_EQUAL(!before.empty(), two);
++            BOOST_CHECK_EQUAL(!after.empty(), two || refund);
++            if (two) BOOST_CHECK_EQUAL(WitnessSize(before), policy.MaxSatisfactionWeight(emergency));
++            BOOST_CHECK(WitnessSize(after) <= policy.MaxSatisfactionWeight(emergency));
++        }
++    }
++}
++
++BOOST_AUTO_TEST_CASE(leaves_of_strangers)
++{
++    const Party key{1};
++    const auto bytes{[](const CScript& script) { return std::vector<unsigned char>(script.begin(), script.end()); }};
++    const CScript good{CScript() << ToByteVector(key.pub.ec) << OP_CHECKSIGVERIFY << key.pub.ml << OP_CHECKMLSIG};
++    BOOST_REQUIRE(ParseP2MRLeaf(bytes(good)));
++    BOOST_CHECK(!ParseP2MRLeaf(bytes(good))->emergency);
++    for (const CScript& bad : {
++             CScript{},
++             CScript() << OP_TRUE,
++             CScript() << OP_RETURN,
++             CScript() << key.pub.ml,
++             CScript() << ToByteVector(key.pub.ec) << OP_CHECKSIG,
++             CScript() << ToByteVector(key.pub.ec) << OP_CHECKSIGVERIFY,
++             CScript() << key.pub.slh << OP_CHECKMLSIG,
++             CScript() << key.pub.ml << OP_CHECKSLHSIG,
++             CScript() << key.pub.ml << OP_CHECKMLSIGADD,
++             CScript() << key.pub.ml << OP_CHECKMLSIG << OP_DROP,
++             CScript() << key.pub.ml << OP_CHECKMLSIG << OP_TRUE << OP_CHECKLOCKTIMEVERIFY << OP_DROP,
++             CScript() << OP_16 << OP_CHECKLOCKTIMEVERIFY << key.pub.ml << OP_CHECKMLSIG,
++             CScript() << OP_0 << OP_CHECKLOCKTIMEVERIFY << OP_DROP << key.pub.ml << OP_CHECKMLSIG,
++         }) {
++        BOOST_CHECK(!ParseP2MRLeaf(bytes(bad)));
++    }
++    auto cut{bytes(good)};
++    cut.resize(40);
++    BOOST_CHECK(!ParseP2MRLeaf(cut));
++    const auto locked{ParseP2MRLeaf(bytes(CScript() << OP_16 << OP_CHECKLOCKTIMEVERIFY << OP_DROP << key.pub.slh << OP_CHECKSLHSIG))};
++    BOOST_REQUIRE(locked && locked->locktime);
++    BOOST_CHECK_EQUAL(*locked->locktime, 16);
++    BOOST_CHECK(locked->emergency);
++}
++
++BOOST_AUTO_TEST_CASE(descriptor_round_trip)
++{
++    const std::vector<Party> parties{Party{1}, Party{2}, Party{3}, Party{4}};
++    P2MRPolicy escrow;
++    for (const auto& party : parties) escrow.keys.push_back(party.pub);
++    for (const uint32_t height : {1U, 16U, 17U, 100'000U, 499'999'999U}) {
++        escrow.height = height;
++        for (const P2MRPolicy& policy : {escrow, P2MRPolicy{.keys = {parties[0].pub}, .nonce = uint256::ONE}}) {
++            FlatSigningProvider keys, out;
++            std::string error;
++            const auto parsed{Parse(policy.ToString(), keys, error)};
++            BOOST_REQUIRE_MESSAGE(parsed.size() == 1, error);
++            BOOST_CHECK_EQUAL(parsed[0]->ToString(), policy.ToString() + "#" + GetDescriptorChecksum(policy.ToString()));
++            BOOST_CHECK(parsed[0]->IsSolvable() && !parsed[0]->IsRange());
++            std::vector<CScript> scripts;
++            BOOST_REQUIRE(parsed[0]->Expand(0, keys, scripts, out));
++            BOOST_REQUIRE_EQUAL(scripts.size(), 1U);
++            BOOST_CHECK(scripts[0] == GetScriptForP2MR(policy.GetRoot()));
++            BOOST_CHECK_EQUAL(InferDescriptor(scripts[0], out)->ToString(), parsed[0]->ToString());
++            BOOST_CHECK_EQUAL(InferDescriptor(scripts[0], keys)->IsSolvable(), false);
++        }
++    }
++    escrow.height = 500'000'000;
++    FlatSigningProvider keys;
++    std::string error;
++    BOOST_CHECK(Parse(escrow.ToString(), keys, error).empty());
++    BOOST_CHECK(Parse("qmr()", keys, error).empty());
++    BOOST_CHECK(Parse("qescrow(,,,,)", keys, error).empty());
++}
++
++BOOST_AUTO_TEST_CASE(psbt_fields)
++{
++    const std::vector<Party> parties{Party{1}, Party{2}, Party{3}, Party{4}};
++    P2MRPolicy policy;
++    for (const auto& party : parties) policy.keys.push_back(party.pub);
++    policy.height = 500;
++    const CScript script{GetScriptForP2MR(policy.GetRoot())};
++    CMutableTransaction tx;
++    tx.vin.emplace_back(Txid::FromUint256(uint256::ONE), 0);
++    tx.vout.emplace_back(1000, script);
++    PartiallySignedTransaction psbt{tx};
++    psbt.inputs[0].witness_utxo = CTxOut(2000, script);
++
++    const auto round_trip{[](const PartiallySignedTransaction& in) {
++        DataStream stream;
++        stream << in;
++        const auto bytes{stream.str()};
++        PartiallySignedTransaction out;
++        stream >> out;
++        DataStream again;
++        again << out;
++        BOOST_CHECK(again.str() == bytes);
++        return out;
++    }};
++    const auto sign{[&](PartiallySignedTransaction in, int party, bool with_policy) {
++        FlatSigningProvider keys;
++        if (with_policy) keys.p2mr_policies.emplace(policy.GetRoot(), policy);
++        parties[party].AddTo(keys);
++        const auto txdata{PrecomputePSBTData(in)};
++        const auto result{SignPSBTInput(keys, in, 0, &txdata, std::nullopt, nullptr, /*finalize=*/true)};
++        BOOST_CHECK(result == common::PSBTError::OK || result == common::PSBTError::INCOMPLETE);
++        return round_trip(in);
++    }};
++    // The first signer knows the descriptor, the second only sees the PSBT.
++    const auto first{sign(psbt, 0, true)};
++    BOOST_CHECK_EQUAL(first.inputs[0].m_p2mr_leaves.size(), 8U);
++    BOOST_CHECK_EQUAL(first.inputs[0].m_pq_sigs.size(), 2U); // with the seller and with the arbiter
++    BOOST_CHECK(first.inputs[0].final_script_witness.IsNull());
++    BOOST_CHECK(sign(first, 3, false).inputs[0].final_script_witness.IsNull());
++    BOOST_CHECK(!sign(first, 2, false).inputs[0].final_script_witness.IsNull());
++    // Signed separately, then merged
++    auto merged{first};
++    BOOST_CHECK(merged.Merge(sign(psbt, 1, true)));
++    BOOST_CHECK(FinalizePSBT(merged));
++    BOOST_CHECK(!merged.inputs[0].final_script_witness.IsNull());
++}
++
++BOOST_AUTO_TEST_CASE(seed_text)
++{
++    BOOST_CHECK(!PqScriptPubKeyMan::ParseSeedText(""));
++    BOOST_CHECK(!PqScriptPubKeyMan::ParseSeedText("qgtmseed1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"));
++    BOOST_CHECK(!PqScriptPubKeyMan::ParseSeedText("bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr"));
++}
++
++BOOST_AUTO_TEST_SUITE_END()
++} // namespace wallet
+diff --git a/src/wallet/wallet.cpp b/src/wallet/wallet.cpp
+index 1e7ad3f..40ef7a7 100644
+--- a/src/wallet/wallet.cpp
++++ b/src/wallet/wallet.cpp
+@@ -9,6 +9,7 @@
+ #include <addresstype.h>
+ #include <blockfilter.h>
+ #include <chain.h>
++#include <chainparams.h>
+ #include <coins.h>
+ #include <common/args.h>
+ #include <common/messages.h>
+@@ -65,6 +66,7 @@
+ #include <wallet/crypter.h>
+ #include <wallet/db.h>
+ #include <wallet/external_signer_scriptpubkeyman.h>
++#include <wallet/pqspkm.h>
+ #include <wallet/scriptpubkeyman.h>
+ #include <wallet/transaction.h>
+ #include <wallet/types.h>
+@@ -312,6 +314,10 @@ public:
+     {
+         // create initial filter with scripts from all ScriptPubKeyMans
+         for (auto spkm : m_wallet.GetAllScriptPubKeyMans()) {
++            if (const auto pq_spkm{dynamic_cast<PqScriptPubKeyMan*>(spkm)}) {
++                AddPqScriptPubKeys(*pq_spkm);
++                continue;
++            }
+             auto desc_spkm{dynamic_cast<DescriptorScriptPubKeyMan*>(spkm)};
+             assert(desc_spkm != nullptr);
+             AddScriptPubKeys(desc_spkm);
+@@ -325,6 +331,7 @@ public:
+     void UpdateIfNeeded()
+     {
+         // repopulate filter with new scripts if top-up has happened since last iteration
++        if (const auto pq_spkm{m_wallet.GetPqScriptPubKeyMan()}) AddPqScriptPubKeys(*pq_spkm);
+         for (const auto& [desc_spkm_id, last_range_end] : m_last_range_ends) {
+             auto desc_spkm{dynamic_cast<DescriptorScriptPubKeyMan*>(m_wallet.GetScriptPubKeyMan(desc_spkm_id))};
+             assert(desc_spkm != nullptr);
+@@ -350,8 +357,17 @@ private:
+       * take possible keypool top-ups into account.
+       */
+     std::map<uint256, int32_t> m_last_range_ends;
++    size_t m_pq_scripts{0}; //!< how many scripts of the post-quantum keys are in the filter
+     GCSFilter::ElementSet m_filter_set;
+ 
++    void AddPqScriptPubKeys(const PqScriptPubKeyMan& spkm)
++    {
++        for (const auto& script : spkm.GetScriptPubKeysFrom(m_pq_scripts)) {
++            m_filter_set.emplace(script.begin(), script.end());
++            ++m_pq_scripts;
++        }
++    }
++
+     void AddScriptPubKeys(const DescriptorScriptPubKeyMan* desc_spkm, int32_t last_range_end = 0)
+     {
+         for (const auto& script_pub_key : desc_spkm->GetScriptPubKeys(last_range_end)) {
+@@ -570,7 +586,7 @@ void CWallet::UpgradeDescriptorCache()
+ 
+     for (ScriptPubKeyMan* spkm : GetAllScriptPubKeyMans()) {
+         DescriptorScriptPubKeyMan* desc_spkm = dynamic_cast<DescriptorScriptPubKeyMan*>(spkm);
+-        desc_spkm->UpgradeDescriptorCache();
++        if (desc_spkm) desc_spkm->UpgradeDescriptorCache();
+     }
+     SetWalletFlag(WALLET_FLAG_LAST_HARDENED_XPUB_CACHED);
+ }
+@@ -865,8 +881,9 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
+         Lock();
+         Unlock(strWalletPassphrase);
+ 
+-        // Make new descriptors with a new seed
+-        if (!IsWalletFlagSet(WALLET_FLAG_BLANK_WALLET)) {
++        // Make new descriptors with a new seed. A post-quantum wallet keeps its only seed, so that a
++        // backup of the seed stays complete.
++        if (!IsWalletFlagSet(WALLET_FLAG_BLANK_WALLET) && !GetPqScriptPubKeyMan()) {
+             SetupDescriptorScriptPubKeyMans();
+         }
+         Lock();
+@@ -2971,6 +2988,17 @@ bool CWallet::LoadWalletArgs(std::shared_ptr<CWallet> wallet, const WalletContex
+         wallet->m_default_change_type = parsed.value();
+     }
+ 
++    if (Params().GetConsensus().fPostQuantum) {
++        const bool default_address{args.GetArg("-addresstype", "").empty()}, default_change{args.GetArg("-changetype", "").empty()};
++        if ((!default_address && wallet->m_default_address_type != OutputType::BECH32M) ||
++            (!default_change && wallet->m_default_change_type != OutputType::BECH32M)) {
++            error = _("This chain only has bech32m (post-quantum) addresses");
++            return false;
++        }
++        wallet->m_default_address_type = OutputType::BECH32M;
++        wallet->m_default_change_type = OutputType::BECH32M;
++    }
++
+     if (const auto arg{args.GetArg("-mintxfee")}) {
+         std::optional<CAmount> min_tx_fee = ParseMoney(*arg);
+         if (!min_tx_fee) {
+@@ -3591,9 +3619,40 @@ DescriptorScriptPubKeyMan& CWallet::SetupDescriptorScriptPubKeyMan(WalletBatch&
+     return *out;
+ }
+ 
++PqScriptPubKeyMan* CWallet::GetPqScriptPubKeyMan() const
++{
++    for (const auto& [_, spkm] : m_spk_managers) {
++        if (const auto pq_spkm{dynamic_cast<PqScriptPubKeyMan*>(spkm.get())}) return pq_spkm;
++    }
++    return nullptr;
++}
++
++PqScriptPubKeyMan& CWallet::LoadPqScriptPubKeyMan(const uint256& id, std::unique_ptr<PqScriptPubKeyMan> spkm)
++{
++    PqScriptPubKeyMan& ret{*spkm};
++    AddScriptPubKeyMan(id, std::move(spkm));
++    return ret;
++}
++
++PqScriptPubKeyMan& CWallet::SetupPqScriptPubKeyMan(WalletBatch& batch, const CKeyingMaterial& seed, int64_t creation_time)
++{
++    AssertLockHeld(cs_wallet);
++    if (GetPqScriptPubKeyMan()) throw std::runtime_error("This wallet already has a seed");
++    if (IsLocked()) throw std::runtime_error("Wallet is locked");
++    const uint256 id{PqScriptPubKeyMan::IDFromSeed(seed)};
++    auto spkm{std::make_unique<PqScriptPubKeyMan>(*this, m_keypool_size)};
++    PqScriptPubKeyMan& ret{*spkm};
++    AddScriptPubKeyMan(id, std::move(spkm));
++    ret.Setup(batch, seed, creation_time);
++    MaybeUpdateBirthTime(creation_time);
++    for (const bool internal : {false, true}) AddActiveScriptPubKeyManWithDb(batch, id, OutputType::BECH32M, internal);
++    return ret;
++}
++
+ void CWallet::SetupDescriptorScriptPubKeyMans(WalletBatch& batch, const CExtKey& master_key)
+ {
+     AssertLockHeld(cs_wallet);
++    if (Params().GetConsensus().fPostQuantum) throw std::runtime_error("BIP32 keys cannot be used on a post-quantum chain");
+     for (bool internal : {false, true}) {
+         for (OutputType t : OUTPUT_TYPES) {
+             SetupDescriptorScriptPubKeyMan(batch, master_key, t, internal);
+@@ -3605,6 +3664,12 @@ void CWallet::SetupOwnDescriptorScriptPubKeyMans(WalletBatch& batch)
+ {
+     AssertLockHeld(cs_wallet);
+     assert(!IsWalletFlagSet(WALLET_FLAG_EXTERNAL_SIGNER));
++    if (Params().GetConsensus().fPostQuantum) {
++        CKeyingMaterial seed(PqScriptPubKeyMan::SEED_SIZE);
++        GetStrongRandBytes(seed);
++        SetupPqScriptPubKeyMan(batch, seed, GetTime());
++        return;
++    }
+     // Make a seed
+     CKey seed_key = GenerateRandomKey();
+     CPubKey seed = seed_key.GetPubKey();
+@@ -3627,6 +3692,7 @@ void CWallet::SetupDescriptorScriptPubKeyMans()
+             return true;
+         })) throw std::runtime_error("Error: cannot process db transaction for descriptors setup");
+     } else {
++        if (Params().GetConsensus().fPostQuantum) throw std::runtime_error("External signers do not support post-quantum keys yet");
+         auto signer = ExternalSignerScriptPubKeyMan::GetExternalSigner();
+         if (!signer) throw std::runtime_error(util::ErrorString(signer).original);
+ 
+@@ -3695,7 +3761,7 @@ void CWallet::LoadActiveScriptPubKeyMan(uint256 id, OutputType type, bool intern
+     spk_mans[type] = spk_man;
+ 
+     const auto it = spk_mans_other.find(type);
+-    if (it != spk_mans_other.end() && it->second == spk_man) {
++    if (it != spk_mans_other.end() && it->second == spk_man && !spk_man->ServesBothChains()) {
+         spk_mans_other.erase(type);
+     }
+ 
+@@ -3741,6 +3807,8 @@ std::optional<bool> CWallet::IsInternalScriptPubKeyMan(ScriptPubKeyMan* spk_man)
+         return std::nullopt;
+     }
+ 
++    if (spk_man->ServesBothChains()) return std::nullopt;
++
+     const auto desc_spk_man = dynamic_cast<DescriptorScriptPubKeyMan*>(spk_man);
+     if (!desc_spk_man) {
+         throw std::runtime_error(std::string(__func__) + ": unexpected ScriptPubKeyMan type.");
+@@ -4504,7 +4572,7 @@ std::set<CExtPubKey> CWallet::GetActiveHDPubKeys() const
+     std::set<CExtPubKey> active_xpubs;
+     for (const auto& spkm : GetActiveScriptPubKeyMans()) {
+         const DescriptorScriptPubKeyMan* desc_spkm = dynamic_cast<DescriptorScriptPubKeyMan*>(spkm);
+-        assert(desc_spkm);
++        if (!desc_spkm) continue; // post-quantum keys are not derived with BIP32
+         LOCK(desc_spkm->cs_desc_man);
+         WalletDescriptor w_desc = desc_spkm->GetWalletDescriptor();
+ 
+@@ -4522,7 +4590,7 @@ std::optional<CKey> CWallet::GetKey(const CKeyID& keyid) const
+ 
+     for (const auto& spkm : GetAllScriptPubKeyMans()) {
+         const DescriptorScriptPubKeyMan* desc_spkm = dynamic_cast<DescriptorScriptPubKeyMan*>(spkm);
+-        assert(desc_spkm);
++        if (!desc_spkm) continue;
+         LOCK(desc_spkm->cs_desc_man);
+         if (std::optional<CKey> key = desc_spkm->GetKey(keyid)) {
+             return key;
+diff --git a/src/wallet/wallet.h b/src/wallet/wallet.h
+index fd4b368..cbf5880 100644
+--- a/src/wallet/wallet.h
++++ b/src/wallet/wallet.h
+@@ -68,6 +68,7 @@ class Wallet;
+ }
+ namespace wallet {
+ class CWallet;
++class PqScriptPubKeyMan;
+ class WalletBatch;
+ enum class DBErrors : int;
+ } // namespace wallet
+@@ -1024,6 +1025,13 @@ public:
+     //! @param[in] internal Whether this ScriptPubKeyMan provides change addresses
+     void DeactivateScriptPubKeyMan(uint256 id, OutputType type, bool internal);
+ 
++    //! The keys of a post-quantum chain, nullptr if this wallet has none
++    PqScriptPubKeyMan* GetPqScriptPubKeyMan() const;
++    //! Give the wallet the keys of this seed. At most one seed per wallet.
++    //! Add post-quantum keys read from the wallet file. The caller must then call FinishLoad().
++    PqScriptPubKeyMan& LoadPqScriptPubKeyMan(const uint256& id, std::unique_ptr<PqScriptPubKeyMan> spkm);
++    PqScriptPubKeyMan& SetupPqScriptPubKeyMan(WalletBatch& batch, const CKeyingMaterial& seed, int64_t creation_time) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
++
+     //! Create new DescriptorScriptPubKeyMan and add it to the wallet
+     DescriptorScriptPubKeyMan& SetupDescriptorScriptPubKeyMan(WalletBatch& batch, const CExtKey& master_key, const OutputType& output_type, bool internal) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+     //! Create new DescriptorScriptPubKeyMans and add them to the wallet
+diff --git a/src/wallet/walletdb.cpp b/src/wallet/walletdb.cpp
+index 6e6aab1..4683721 100644
+--- a/src/wallet/walletdb.cpp
++++ b/src/wallet/walletdb.cpp
+@@ -21,6 +21,7 @@
+ #include <util/translation.h>
+ #include <wallet/migrate.h>
+ #include <wallet/sqlite.h>
++#include <wallet/pqspkm.h>
+ #include <wallet/wallet.h>
+ 
+ #include <atomic>
+@@ -49,6 +50,10 @@ const std::string NAME{"name"};
+ const std::string OLD_KEY{"wkey"};
+ const std::string ORDERPOSNEXT{"orderposnext"};
+ const std::string POOL{"pool"};
++const std::string PQCRYPTEDSEED{"pqcseed"};
++const std::string PQKEY{"pqkey"};
++const std::string PQMETA{"pqmeta"};
++const std::string PQSEED{"pqseed"};
+ const std::string PURPOSE{"purpose"};
+ const std::string SETTINGS{"settings"};
+ const std::string TX{"tx"};
+@@ -214,6 +219,26 @@ bool WalletBatch::EraseActiveScriptPubKeyMan(uint8_t type, bool internal)
+     return EraseIC(make_pair(key, type));
+ }
+ 
++bool WalletBatch::WritePQMeta(const uint256& id, const PQWalletMeta& meta)
++{
++    return WriteIC(std::make_pair(DBKeys::PQMETA, id), meta);
++}
++
++bool WalletBatch::WritePQSeed(const uint256& id, const CKeyingMaterial& seed)
++{
++    return WriteIC(std::make_pair(DBKeys::PQSEED, id), seed, false);
++}
++
++bool WalletBatch::WriteCryptedPQSeed(const uint256& id, const std::vector<unsigned char>& crypted)
++{
++    return WriteIC(std::make_pair(DBKeys::PQCRYPTEDSEED, id), crypted, false) && EraseIC(std::make_pair(DBKeys::PQSEED, id));
++}
++
++bool WalletBatch::WritePQKey(const uint256& id, uint32_t chain, uint32_t index, const PQAddressKey& key)
++{
++    return WriteIC(std::make_pair(DBKeys::PQKEY, std::make_pair(id, std::make_pair(chain, index))), key);
++}
++
+ bool WalletBatch::WriteDescriptorKey(const uint256& desc_id, const CPubKey& pubkey, const CPrivKey& privkey)
+ {
+     // hash pubkey/privkey to accelerate wallet load
+@@ -920,6 +945,71 @@ static DBErrors LoadDescriptorWalletRecords(CWallet* pwallet, DatabaseBatch& bat
+     return desc_res.m_result;
+ }
+ 
++static DBErrors LoadPostQuantumRecords(CWallet* pwallet, DatabaseBatch& batch) EXCLUSIVE_LOCKS_REQUIRED(pwallet->cs_wallet)
++{
++    AssertLockHeld(pwallet->cs_wallet);
++
++    return LoadRecords(pwallet, batch, DBKeys::PQMETA,
++        [&batch] (CWallet* pwallet, DataStream& key, DataStream& value, std::string& err) {
++        uint256 id;
++        key >> id;
++        PQWalletMeta meta;
++        value >> meta;
++
++        auto spkm{std::make_unique<PqScriptPubKeyMan>(*pwallet, pwallet->m_keypool_size)};
++        if (!spkm->LoadMeta(id, meta)) {
++            err = "Error reading wallet database: unknown version of the post-quantum keys";
++            return DBErrors::UNKNOWN_DESCRIPTOR;
++        }
++
++        const auto read_id{[&id](DataStream& key) {
++            uint256 record_id;
++            key >> record_id;
++            return record_id == id;
++        }};
++        const auto load{[&](const std::string& type, LoadFunc load_func) {
++            DataStream prefix{PrefixStream(type, id)};
++            return LoadRecords(pwallet, batch, type, prefix, load_func);
++        }};
++        DBErrors result{DBErrors::LOAD_OK};
++        result = std::max(result, load(DBKeys::PQSEED,
++            [&] (CWallet*, DataStream& key, DataStream& value, std::string& err) {
++            CKeyingMaterial seed;
++            value >> seed;
++            if (read_id(key) && spkm->LoadSeed(seed)) return DBErrors::LOAD_OK;
++            err = "Error reading wallet database: post-quantum seed corrupt";
++            return DBErrors::CORRUPT;
++        }).m_result);
++        result = std::max(result, load(DBKeys::PQCRYPTEDSEED,
++            [&] (CWallet*, DataStream&, DataStream& value, std::string&) {
++            std::vector<unsigned char> crypted;
++            value >> crypted;
++            spkm->LoadCryptedSeed(crypted);
++            return DBErrors::LOAD_OK;
++        }).m_result);
++        result = std::max(result, load(DBKeys::PQKEY,
++            [&] (CWallet*, DataStream& key, DataStream& value, std::string& err) {
++            uint32_t chain, index;
++            PQAddressKey address;
++            if (read_id(key)) {
++                key >> chain >> index;
++                value >> address;
++                if (chain <= PqScriptPubKeyMan::INTERNAL && index < 0x80000000 &&
++                    spkm->LoadKey(static_cast<PqScriptPubKeyMan::Chain>(chain), index, std::move(address))) return DBErrors::LOAD_OK;
++            }
++            err = "Error reading wallet database: post-quantum address corrupt";
++            return DBErrors::CORRUPT;
++        }).m_result);
++        if (result != DBErrors::LOAD_OK) return result;
++
++        if (!pwallet->LoadPqScriptPubKeyMan(id, std::move(spkm)).FinishLoad()) {
++            err = "Error reading wallet database: post-quantum records missing or corrupt";
++            return DBErrors::CORRUPT;
++        }
++        return DBErrors::LOAD_OK;
++    }).m_result;
++}
++
+ static DBErrors LoadAddressBookRecords(CWallet* pwallet, DatabaseBatch& batch) EXCLUSIVE_LOCKS_REQUIRED(pwallet->cs_wallet)
+ {
+     AssertLockHeld(pwallet->cs_wallet);
+@@ -1134,6 +1224,10 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
+         // when in reality the wallet is simply too new.
+         if (result == DBErrors::UNKNOWN_DESCRIPTOR) return result;
+ 
++        // Load the keys of a post-quantum chain
++        result = std::max(LoadPostQuantumRecords(pwallet, *m_batch), result);
++        if (result == DBErrors::UNKNOWN_DESCRIPTOR) return result;
++
+         // Load address book
+         result = std::max(LoadAddressBookRecords(pwallet, *m_batch), result);
+ 
+diff --git a/src/wallet/walletdb.h b/src/wallet/walletdb.h
+index 65ff8c0..1e29bb6 100644
+--- a/src/wallet/walletdb.h
++++ b/src/wallet/walletdb.h
+@@ -9,6 +9,7 @@
+ #include <key.h>
+ #include <primitives/transaction_identifier.h>
+ #include <script/sign.h>
++#include <wallet/crypter.h>
+ #include <wallet/db.h>
+ #include <wallet/walletutil.h>
+ 
+@@ -25,6 +26,8 @@ namespace wallet {
+ class CMasterKey;
+ class CWallet;
+ class CWalletTx;
++struct PQAddressKey;
++struct PQWalletMeta;
+ struct WalletContext;
+ 
+ // Logs information about the database, including available engines, features, and other capabilities
+@@ -76,6 +79,10 @@ extern const std::string NAME;
+ extern const std::string OLD_KEY;
+ extern const std::string ORDERPOSNEXT;
+ extern const std::string POOL;
++extern const std::string PQCRYPTEDSEED;
++extern const std::string PQKEY;
++extern const std::string PQMETA;
++extern const std::string PQSEED;
+ extern const std::string PURPOSE;
+ extern const std::string SETTINGS;
+ extern const std::string TX;
+@@ -244,6 +251,12 @@ public:
+ 
+     bool WriteOrderPosNext(int64_t nOrderPosNext);
+ 
++    bool WritePQMeta(const uint256& id, const PQWalletMeta& meta);
++    bool WritePQSeed(const uint256& id, const CKeyingMaterial& seed);
++    /** Also erases the plain seed. */
++    bool WriteCryptedPQSeed(const uint256& id, const std::vector<unsigned char>& crypted);
++    bool WritePQKey(const uint256& id, uint32_t chain, uint32_t index, const PQAddressKey& key);
++
+     bool WriteDescriptorKey(const uint256& desc_id, const CPubKey& pubkey, const CPrivKey& privkey);
+     bool WriteCryptedDescriptorKey(const uint256& desc_id, const CPubKey& pubkey, const std::vector<unsigned char>& secret);
+     bool WriteDescriptor(const uint256& desc_id, const WalletDescriptor& descriptor);
+-- 
+2.43.0
+

@@ -1,0 +1,1 @@
+{"name": "coin-agent", "version": "0.1.0", "private": true, "license": "MIT", "type": "module", "engines": {"node": ">=20"}, "bin": {"coin-agent": "cli.js"}, "scripts": {"test": "node --test --test-concurrency=1 test/unit.test.js test/phone-unit.test.js test/win-parts.test.js"}}

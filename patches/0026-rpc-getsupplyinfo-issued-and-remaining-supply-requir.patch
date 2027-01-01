@@ -1,0 +1,189 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Tue, 22 Dec 2026 01:49:05 +0000
+Subject: [PATCH 26/46] =?UTF-8?q?rpc:=20getsupplyinfo=20=E2=80=94=20issued?=
+ =?UTF-8?q?=20and=20remaining=20supply,=20required=20founding=20amounts,?=
+ =?UTF-8?q?=20RandomX=20key=20schedule?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/rpc/blockchain.cpp | 129 +++++++++++++++++++++++++++++++++++++++++
+ src/test/fuzz/rpc.cpp  |   1 +
+ 2 files changed, 130 insertions(+)
+
+diff --git a/src/rpc/blockchain.cpp b/src/rpc/blockchain.cpp
+index c0502d4..03d7ed2 100644
+--- a/src/rpc/blockchain.cpp
++++ b/src/rpc/blockchain.cpp
+@@ -32,10 +32,12 @@
+ #include <node/transaction.h>
+ #include <node/utxo_snapshot.h>
+ #include <node/warnings.h>
++#include <pow.h>
+ #include <primitives/transaction.h>
+ #include <rpc/server.h>
+ #include <rpc/server_util.h>
+ #include <rpc/util.h>
++#include <rxpow.h>
+ #include <script/descriptor.h>
+ #include <serialize.h>
+ #include <streams.h>
+@@ -267,6 +269,132 @@ static RPCHelpMan getblockcount()
+     };
+ }
+ 
++static RPCHelpMan getsupplyinfo()
++{
++    return RPCHelpMan{
++        "getsupplyinfo",
++        "Returns the supply rule and how much of it the active chain has issued, the required founding outputs\n"
++        "paid so far, and the RandomX key schedule. \"issued\" is the sum of what each block was allowed to claim:\n"
++        "an amount a block leaves unclaimed is never issued again. For the coins that exist, use gettxoutsetinfo.\n",
++        {},
++        RPCResult{
++            RPCResult::Type::OBJ, "", "",
++            {
++                {RPCResult::Type::NUM, "height", "Height of the active chain tip"},
++                {RPCResult::Type::STR_HEX, "bestblockhash", "Hash of the active chain tip"},
++                {RPCResult::Type::STR, "rule", "\"work\" (reward per expected hash, scaled by the unissued share) or \"halving\""},
++                {RPCResult::Type::STR_AMOUNT, "max_supply", "Most coins that can ever be issued"},
++                {RPCResult::Type::STR_AMOUNT, "issued", "Issued up to and including the tip"},
++                {RPCResult::Type::STR_AMOUNT, "remaining", "max_supply - issued"},
++                {RPCResult::Type::STR_AMOUNT, "next_block_subsidy", "Subsidy the next block may claim at the tip's difficulty"},
++                {RPCResult::Type::OBJ, "founding", "Outputs that coinbases of blocks 1..last_height must contain",
++                {
++                    {RPCResult::Type::NUM, "last_height", "Last height with founding outputs (0: none)"},
++                    {RPCResult::Type::NUM, "rotation", "Blocks per script before the next script of each output is used"},
++                    {RPCResult::Type::STR_AMOUNT, "required_total", "Sum of the required founding amounts of blocks 1..min(height, last_height)"},
++                    {RPCResult::Type::ARR, "outputs", "",
++                    {
++                        {RPCResult::Type::OBJ, "", "",
++                        {
++                            {RPCResult::Type::NUM, "bps", "Share of each block subsidy, in basis points"},
++                            {RPCResult::Type::STR_AMOUNT, "required", "Required so far for this output"},
++                            {RPCResult::Type::NUM, "script_index", /*optional=*/true, "Index of the script the next block must pay (absent after last_height)"},
++                            {RPCResult::Type::STR_HEX, "script", /*optional=*/true, "That script"},
++                        }},
++                    }},
++                }},
++                {RPCResult::Type::OBJ, "randomx", /*optional=*/true, "Present when the proof of work is RandomX",
++                {
++                    {RPCResult::Type::NUM, "key_interval", "Blocks between key changes"},
++                    {RPCResult::Type::NUM, "key_lag", "Blocks between a key block and the first block that uses it"},
++                    {RPCResult::Type::NUM, "next_key_height", "Height of the key block for the next block"},
++                    {RPCResult::Type::STR_HEX, "next_key", "RandomX key for the next block, in the byte order passed to RandomX"},
++                    {RPCResult::Type::NUM, "next_key_change_height", "First height after the next block that uses a different key block"},
++                }},
++            }},
++        RPCExamples{
++            HelpExampleCli("getsupplyinfo", "")
++            + HelpExampleRpc("getsupplyinfo", "")
++        },
++        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
++{
++    ChainstateManager& chainman = EnsureAnyChainman(request.context);
++    LOCK(cs_main);
++    const CChain& chain{chainman.ActiveChain()};
++    const CBlockIndex* tip{CHECK_NONFATAL(chain.Tip())};
++    const Consensus::Params& params{chainman.GetConsensus()};
++    const bool work_rule{params.nMaxSupply > 0};
++
++    CAmount issued{0};
++    if (work_rule) {
++        issued = tip->nChainIssued;
++    } else {
++        for (int h = 1; h <= tip->nHeight; ++h) issued += GetBlockSubsidy(h, params);
++    }
++    const CAmount max_supply{work_rule ? params.nMaxSupply : MAX_MONEY};
++
++    UniValue result(UniValue::VOBJ);
++    result.pushKV("height", tip->nHeight);
++    result.pushKV("bestblockhash", tip->GetBlockHash().GetHex());
++    result.pushKV("rule", work_rule ? "work" : "halving");
++    result.pushKV("max_supply", ValueFromAmount(max_supply));
++    result.pushKV("issued", ValueFromAmount(issued));
++    result.pushKV("remaining", ValueFromAmount(max_supply - issued));
++    // Without a block header, GetNextWorkRequired cannot apply the min-difficulty exception; the halving
++    // rule ignores the bits anyway, and chains with that exception never use the work rule (chainparams).
++    const uint32_t next_bits{params.fPowAllowMinDifficultyBlocks ? tip->nBits : GetNextWorkRequired(tip, nullptr, params)};
++    result.pushKV("next_block_subsidy", ValueFromAmount(GetNextBlockSubsidy(tip, next_bits, params)));
++
++    // Same amounts as ConnectBlock requires (GetFoundingOutputs with the block's own subsidy).
++    std::vector<CAmount> required(params.vFoundingOutputs.size(), 0);
++    const int founding_end{std::min(tip->nHeight, params.nFoundingLastHeight)};
++    for (int h = 1; h <= founding_end; ++h) {
++        const CBlockIndex* index{chain[h]};
++        const CAmount subsidy{GetNextBlockSubsidy(index->pprev, index->nBits, params)};
++        for (size_t i = 0; i < params.vFoundingOutputs.size(); ++i) {
++            required[i] += subsidy * params.vFoundingOutputs[i].bps / 10000;
++        }
++    }
++    UniValue founding(UniValue::VOBJ);
++    founding.pushKV("last_height", params.vFoundingOutputs.empty() ? 0 : params.nFoundingLastHeight);
++    founding.pushKV("rotation", params.nFoundingRotation);
++    CAmount required_total{0};
++    UniValue outputs(UniValue::VARR);
++    const int next_height{tip->nHeight + 1};
++    for (size_t i = 0; i < params.vFoundingOutputs.size(); ++i) {
++        const auto& out{params.vFoundingOutputs[i]};
++        required_total += required[i];
++        UniValue o(UniValue::VOBJ);
++        o.pushKV("bps", out.bps);
++        o.pushKV("required", ValueFromAmount(required[i]));
++        if (next_height <= params.nFoundingLastHeight) {
++            const size_t index{static_cast<size_t>((next_height - 1) / params.nFoundingRotation)};
++            o.pushKV("script_index", static_cast<int64_t>(index));
++            o.pushKV("script", HexStr(out.scripts.at(index)));
++        }
++        outputs.push_back(std::move(o));
++    }
++    founding.pushKV("required_total", ValueFromAmount(required_total));
++    founding.pushKV("outputs", std::move(outputs));
++    result.pushKV("founding", std::move(founding));
++
++    if (params.fPowRandomX) {
++        const int64_t epoch{params.nRxKeyInterval}, lag{params.nRxKeyLag};
++        const int64_t first_change{epoch + lag + 1};
++        const int64_t next_change{next_height < first_change ? first_change : ((next_height - lag - 1) / epoch + 1) * epoch + lag + 1};
++        UniValue rx(UniValue::VOBJ);
++        rx.pushKV("key_interval", epoch);
++        rx.pushKV("key_lag", lag);
++        rx.pushKV("next_key_height", rxpow::KeyHeight(next_height, params));
++        rx.pushKV("next_key", HexStr(rxpow::KeyForNext(tip, params)));
++        rx.pushKV("next_key_change_height", next_change);
++        result.pushKV("randomx", std::move(rx));
++    }
++    return result;
++},
++    };
++}
++
+ static RPCHelpMan getbestblockhash()
+ {
+     return RPCHelpMan{
+@@ -3501,6 +3629,7 @@ void RegisterBlockchainRPCCommands(CRPCTable& t)
+ {
+     static const CRPCCommand commands[]{
+         {"blockchain", &getblockchaininfo},
++        {"blockchain", &getsupplyinfo},
+         {"blockchain", &getchaintxstats},
+         {"blockchain", &getblockstats},
+         {"blockchain", &getbestblockhash},
+diff --git a/src/test/fuzz/rpc.cpp b/src/test/fuzz/rpc.cpp
+index e8daf9d..38f545e 100644
+--- a/src/test/fuzz/rpc.cpp
++++ b/src/test/fuzz/rpc.cpp
+@@ -153,6 +153,7 @@ const std::vector<std::string> RPC_COMMANDS_SAFE_FOR_FUZZING{
+     "getrawmempool",
+     "getrawtransaction",
+     "getrpcinfo",
++    "getsupplyinfo",
+     "gettxout",
+     "gettxoutsetinfo",
+     "gettxspendingprevout",
+-- 
+2.43.0
+

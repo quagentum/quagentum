@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Tue, 22 Dec 2026 03:36:11 +0000
+Subject: [PATCH 28/46] lab: -labdnsseed/-labfixedseed: give test network peer
+ discovery as settings
+
+The test networks (lab/labreg) have no hard-coded seeds. For a new node on the public
+test network to find peers without manual help, it must take DNS seeds and fixed seeds
+as start-up arguments. Values are checked at start: empty values, whitespace, DNS names
+with a port, fixed seeds without a port and fixed seeds given as names are refused.
+Main network parameters are not touched.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/chainparams.cpp        | 32 +++++++++++++++++++++++++++++---
+ src/chainparamsbase.cpp    |  2 ++
+ src/kernel/chainparams.cpp | 14 ++++++++++----
+ src/kernel/chainparams.h   | 10 ++++++++++
+ 4 files changed, 51 insertions(+), 7 deletions(-)
+
+diff --git a/src/chainparams.cpp b/src/chainparams.cpp
+index a9343bf..7634efc 100644
+--- a/src/chainparams.cpp
++++ b/src/chainparams.cpp
+@@ -10,6 +10,9 @@
+ #include <consensus/params.h>
+ #include <deploymentinfo.h>
+ #include <logging.h>
++#include <netbase.h>
++#include <protocol.h>
++#include <streams.h>
+ #include <tinyformat.h>
+ #include <util/chaintype.h>
+ #include <util/strencodings.h>
+@@ -41,6 +44,27 @@ void ReadSigNetArgs(const ArgsManager& args, CChainParams::SigNetOptions& option
+     }
+ }
+ 
++void ReadLabArgs(const ArgsManager& args, CChainParams::LabOptions& options)
++{
++    for (const std::string& host : args.GetArgs("-labdnsseed")) {
++        if (host.empty() || host.find_first_of(" :/") != std::string::npos) {
++            throw std::runtime_error(strprintf("Invalid -labdnsseed (%s): a hostname without port.", host));
++        }
++        options.dns_seeds.push_back(host);
++    }
++    DataStream raw;
++    ParamsStream s{raw, CAddress::V2_NETWORK};
++    for (const std::string& arg : args.GetArgs("-labfixedseed")) {
++        const auto endpoint{Lookup(arg, /*portDefault=*/0, /*fAllowLookup=*/false)};
++        if (!endpoint || endpoint->GetPort() == 0) {
++            throw std::runtime_error(strprintf("Invalid -labfixedseed (%s): a numeric address with port, e.g. 203.0.113.7:29335.", arg));
++        }
++        s << *endpoint;
++    }
++    const auto bytes{MakeUCharSpan(raw)};
++    options.fixed_seeds.assign(bytes.begin(), bytes.end());
++}
++
+ void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& options)
+ {
+     if (auto value = args.GetBoolArg("-fastprune")) options.fastprune = *value;
+@@ -134,9 +158,11 @@ std::unique_ptr<const CChainParams> CreateChainParams(const ArgsManager& args, c
+         return CChainParams::RegTest(opts);
+     }
+     case ChainType::LAB:
+-        return CChainParams::Lab(/*fast=*/false);
+-    case ChainType::LABREG:
+-        return CChainParams::Lab(/*fast=*/true);
++    case ChainType::LABREG: {
++        auto opts = CChainParams::LabOptions{};
++        ReadLabArgs(args, opts);
++        return CChainParams::Lab(/*fast=*/chain == ChainType::LABREG, opts);
++    }
+     }
+     assert(false);
+ }
+diff --git a/src/chainparamsbase.cpp b/src/chainparamsbase.cpp
+index daaa5d9..37f5639 100644
+--- a/src/chainparamsbase.cpp
++++ b/src/chainparamsbase.cpp
+@@ -22,6 +22,8 @@ void SetupChainParamsBaseOptions(ArgsManager& argsman)
+     argsman.AddArg("-vbparams=deployment:start:end[:min_activation_height]", "Use given start/end times and min_activation_height for specified version bits deployment (regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
+     argsman.AddArg("-signet", "Use the signet chain. Equivalent to -chain=signet. Note that the network is defined by the -signetchallenge parameter", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+     argsman.AddArg("-signetchallenge", "Blocks must satisfy the given script to be considered valid (only for signet networks; defaults to the global default signet test network challenge)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
++    argsman.AddArg("-labdnsseed=<host>", "DNS seed for the lab and labreg chains, queried as x9.<host> (may be used multiple times; the lab chains have no built-in seeds)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
++    argsman.AddArg("-labfixedseed=<ip:port>", "Fixed seed for the lab and labreg chains, used like the built-in fixed seeds when the address manager is empty (may be used multiple times)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
+     argsman.AddArg("-signetseednode", "Specify a seed node for the signet network, in the hostname[:port] format, e.g. sig.net:1234 (may be used multiple times to specify multiple seed nodes; defaults to the global default signet test network seed node(s))", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
+ }
+ 
+diff --git a/src/kernel/chainparams.cpp b/src/kernel/chainparams.cpp
+index 955f521..9633317 100644
+--- a/src/kernel/chainparams.cpp
++++ b/src/kernel/chainparams.cpp
+@@ -697,7 +697,7 @@ public:
+ class CLabParams : public CChainParams
+ {
+ public:
+-    explicit CLabParams(bool fast)
++    explicit CLabParams(bool fast, const LabOptions& options)
+     {
+         m_chain_type = fast ? ChainType::LABREG : ChainType::LAB;
+         consensus.signet_blocks = false;
+@@ -793,8 +793,9 @@ public:
+         consensus.nAsertAnchorBits = genesis.nBits;
+         assert(consensus.hashGenesisBlock == (fast ? uint256{"89d230edfe01d1e26b2bc6ab9a606eda6b057de3e240606dbd10ed78bd013362"} : uint256{"9ca8e55ddb270056efd39a3b3d2e76b154022e48e8178b7955ac595f6c981e91"}));
+ 
+-        vFixedSeeds.clear();
+-        vSeeds.clear();
++        // No built-in seeds: a lab network is private. -labdnsseed / -labfixedseed name its first peers.
++        vSeeds = options.dns_seeds;
++        vFixedSeeds = options.fixed_seeds;
+ 
+         base58Prefixes[PUBKEY_ADDRESS] = std::vector<unsigned char>(1, fast ? 90 : 26);
+         base58Prefixes[SCRIPT_ADDRESS] = std::vector<unsigned char>(1, fast ? 92 : 28);
+@@ -818,7 +819,12 @@ public:
+ 
+ std::unique_ptr<const CChainParams> CChainParams::Lab(bool fast)
+ {
+-    return std::make_unique<const CLabParams>(fast);
++    return Lab(fast, LabOptions{});
++}
++
++std::unique_ptr<const CChainParams> CChainParams::Lab(bool fast, const LabOptions& options)
++{
++    return std::make_unique<const CLabParams>(fast, options);
+ }
+ 
+ std::unique_ptr<const CChainParams> CChainParams::SigNet(const SigNetOptions& options)
+diff --git a/src/kernel/chainparams.h b/src/kernel/chainparams.h
+index 8ad1055..a192625 100644
+--- a/src/kernel/chainparams.h
++++ b/src/kernel/chainparams.h
+@@ -159,7 +159,17 @@ public:
+     static std::unique_ptr<const CChainParams> Main();
+     static std::unique_ptr<const CChainParams> TestNet();
+     static std::unique_ptr<const CChainParams> TestNet4();
++    /**
++     * LabOptions: where a lab chain node looks for its first peers. The chains ship with none, so a
++     * network is only found through these, -seednode, -addnode or -connect.
++     */
++    struct LabOptions {
++        std::vector<std::string> dns_seeds{};   //!< hostnames, queried as x9.<host>
++        std::vector<uint8_t> fixed_seeds{};     //!< BIP155 serialized endpoints, like chainparamsseeds.h
++    };
++
+     static std::unique_ptr<const CChainParams> Lab(bool fast);
++    static std::unique_ptr<const CChainParams> Lab(bool fast, const LabOptions& options);
+ 
+ protected:
+     CChainParams() = default;
+-- 
+2.43.0
+

@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Thu, 17 Dec 2026 12:40:34 +0000
+Subject: [PATCH 16/46] Wallet: encryption stops cleanly if its first records
+ cannot be written
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/wallet/wallet.cpp | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/src/wallet/wallet.cpp b/src/wallet/wallet.cpp
+index 6a613ec..6190089 100644
+--- a/src/wallet/wallet.cpp
++++ b/src/wallet/wallet.cpp
+@@ -853,8 +853,13 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
+             encrypted_batch = nullptr;
+             return false;
+         }
+-        encrypted_batch->WriteMasterKey(nMasterKeyMaxID, master_key);
+-        encrypted_batch->WriteRewriteNeeded(true);
++        // Nothing is encrypted in memory yet, so this can still be undone.
++        if (!encrypted_batch->WriteMasterKey(nMasterKeyMaxID, master_key) || !encrypted_batch->WriteRewriteNeeded(true)) {
++            encrypted_batch->TxnAbort();
++            delete encrypted_batch;
++            mapMasterKeys.erase(nMasterKeyMaxID--);
++            return false;
++        }
+ 
+         for (const auto& spk_man_pair : m_spk_managers) {
+             auto spk_man = spk_man_pair.second.get();
+-- 
+2.43.0
+

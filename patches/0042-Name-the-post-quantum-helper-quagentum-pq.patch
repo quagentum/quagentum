@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Tue, 29 Dec 2026 06:29:12 +0000
+Subject: [PATCH 42/46] Name the post-quantum helper quagentum-pq
+
+The helper program was still built under its lab name. Ship it as
+quagentum-pq so every bundle carries the project name.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/CMakeLists.txt                       | 4 ++--
+ src/{coinlab-pq.cpp => quagentum-pq.cpp} | 0
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+ rename src/{coinlab-pq.cpp => quagentum-pq.cpp} (100%)
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 67a2c21..8cc5102 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -353,8 +353,8 @@ target_link_libraries(bitcoin_cli
+ 
+ 
+ # Post-quantum key and signature helper.
+-add_executable(coinlab-pq coinlab-pq.cpp)
+-target_link_libraries(coinlab-pq core_interface bitcoin_consensus bitcoin_util)
++add_executable(quagentum-pq quagentum-pq.cpp)
++target_link_libraries(quagentum-pq core_interface bitcoin_consensus bitcoin_util)
+ 
+ # Bitcoin Core RPC client
+ if(BUILD_CLI)
+diff --git a/src/coinlab-pq.cpp b/src/quagentum-pq.cpp
+similarity index 100%
+rename from src/coinlab-pq.cpp
+rename to src/quagentum-pq.cpp
+-- 
+2.43.0
+

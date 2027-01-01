@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Tue, 29 Dec 2026 10:47:30 +0000
+Subject: [PATCH 43/46] Use the project name in the RandomX salt and internal
+ names
+
+Before any network is launched, replace the lab placeholder name:
+- RandomX Argon2 salt "QuagentumRx\x01" (configuration.h and the MSVC
+  configuration.asm). The known-answer test now uses its own key and
+  input and the value computed by the unmodified upstream RandomX
+  v1.2.3 built with this salt.
+- The lab first block text is "quagentum emission test 19/Dec/2026";
+  nonce 2444 meets 0x1f400000, nonce 0 still meets 0x207fffff.
+- Library and symbol names: quagentum_pqsig, quagentum_mldsa44_*.
+
+The main and public test network values are not final yet and do not
+depend on the salt (the block hash is double SHA-256).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/CMakeLists.txt                      |  2 +-
+ src/crypto/pq/CMakeLists.txt            | 14 +++++++-------
+ src/crypto/pq/mldsa_config.h            |  6 +++---
+ src/crypto/rx/src/asm/configuration.asm |  2 +-
+ src/crypto/rx/src/configuration.h       |  2 +-
+ src/kernel/CMakeLists.txt               |  2 +-
+ src/kernel/chainparams.cpp              |  6 +++---
+ src/script/pqsig.cpp                    |  6 +++---
+ src/test/lab_tests.cpp                  |  4 ++--
+ 9 files changed, 22 insertions(+), 22 deletions(-)
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 8cc5102..8edd4f5 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -79,7 +79,7 @@ target_link_libraries(bitcoin_consensus
+     core_interface
+     bitcoin_crypto
+     secp256k1
+-    coinlab_pqsig
++    quagentum_pqsig
+ )
+ 
+ if(WITH_ZMQ)
+diff --git a/src/crypto/pq/CMakeLists.txt b/src/crypto/pq/CMakeLists.txt
+index 89acbc9..fdf1d03 100644
+--- a/src/crypto/pq/CMakeLists.txt
++++ b/src/crypto/pq/CMakeLists.txt
+@@ -1,7 +1,7 @@
+ # Post-quantum signatures: ML-DSA-44 (FIPS 204) and SLH-DSA-SHA2-128s (FIPS 205).
+ # See UPSTREAM.md. Portable C, no CPU dispatch, no external library.
+-project(coinlab_pq LANGUAGES C)
+-add_library(coinlab_pqsig STATIC
++project(quagentum_pq LANGUAGES C)
++add_library(quagentum_pqsig STATIC
+   mldsa/mldsa_native.c
+   slhdsa/sha2_256.c
+   slhdsa/sha2_512.c
+@@ -11,9 +11,9 @@ add_library(coinlab_pqsig STATIC
+   slhdsa/slh_sha2.c
+   slhdsa/slh_shake.c
+ )
+-target_compile_definitions(coinlab_pqsig PUBLIC MLD_CONFIG_FILE="${CMAKE_CURRENT_SOURCE_DIR}/mldsa_config.h")
+-target_include_directories(coinlab_pqsig INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
++target_compile_definitions(quagentum_pqsig PUBLIC MLD_CONFIG_FILE="${CMAKE_CURRENT_SOURCE_DIR}/mldsa_config.h")
++target_include_directories(quagentum_pqsig INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+ # Empty unless SANITIZERS is set. Without it, fuzzing sees neither coverage nor memory errors here.
+-target_link_libraries(coinlab_pqsig PRIVATE sanitize_interface)
+-target_compile_options(coinlab_pqsig PRIVATE -O3 -fno-strict-aliasing)
+-set_target_properties(coinlab_pqsig PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
++target_link_libraries(quagentum_pqsig PRIVATE sanitize_interface)
++target_compile_options(quagentum_pqsig PRIVATE -O3 -fno-strict-aliasing)
++set_target_properties(quagentum_pqsig PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
+diff --git a/src/crypto/pq/mldsa_config.h b/src/crypto/pq/mldsa_config.h
+index dd2223c..93df7fb 100644
+--- a/src/crypto/pq/mldsa_config.h
++++ b/src/crypto/pq/mldsa_config.h
+@@ -1,8 +1,8 @@
+ /* ML-DSA-44 only, portable C only. The choice of CPU must never change a verdict. */
+-#ifndef COINLAB_MLDSA_CONFIG_H
+-#define COINLAB_MLDSA_CONFIG_H
++#ifndef QUAGENTUM_MLDSA_CONFIG_H
++#define QUAGENTUM_MLDSA_CONFIG_H
+ #define MLD_CONFIG_PARAMETER_SET 44
+-#define MLD_CONFIG_NAMESPACE_PREFIX coinlab_mldsa44
++#define MLD_CONFIG_NAMESPACE_PREFIX quagentum_mldsa44
+ #define MLD_CONFIG_NO_RANDOMIZED_API
+ #define MLD_CONFIG_INTERNAL_API_QUALIFIER static
+ #endif
+diff --git a/src/crypto/rx/src/asm/configuration.asm b/src/crypto/rx/src/asm/configuration.asm
+index 3296e08..40d8db2 100644
+--- a/src/crypto/rx/src/asm/configuration.asm
++++ b/src/crypto/rx/src/asm/configuration.asm
+@@ -2,7 +2,7 @@
+ RANDOMX_ARGON_MEMORY EQU 262144t
+ RANDOMX_ARGON_ITERATIONS EQU 3t
+ RANDOMX_ARGON_LANES EQU 1t
+-RANDOMX_ARGON_SALT TEXTEQU <"CoinlabRx\x01">
++RANDOMX_ARGON_SALT TEXTEQU <"QuagentumRx\x01">
+ RANDOMX_CACHE_ACCESSES EQU 8t
+ RANDOMX_SUPERSCALAR_LATENCY EQU 170t
+ RANDOMX_DATASET_BASE_SIZE EQU 2147483648t
+diff --git a/src/crypto/rx/src/configuration.h b/src/crypto/rx/src/configuration.h
+index 1ac99e6..6d4265a 100644
+--- a/src/crypto/rx/src/configuration.h
++++ b/src/crypto/rx/src/configuration.h
+@@ -38,7 +38,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ #define RANDOMX_ARGON_LANES        1
+ 
+ //Argon2d salt
+-#define RANDOMX_ARGON_SALT         "CoinlabRx\x01"
++#define RANDOMX_ARGON_SALT         "QuagentumRx\x01"
+ 
+ //Number of random Cache accesses per Dataset item. Minimum is 2.
+ #define RANDOMX_CACHE_ACCESSES     8
+diff --git a/src/kernel/CMakeLists.txt b/src/kernel/CMakeLists.txt
+index 00764a1..e6825ba 100644
+--- a/src/kernel/CMakeLists.txt
++++ b/src/kernel/CMakeLists.txt
+@@ -105,7 +105,7 @@ target_link_libraries(bitcoinkernel
+     core_interface
+     kernel_warn_interface
+     randomx
+-    coinlab_pqsig
++    quagentum_pqsig
+     secp256k1_objs
+     $<$<PLATFORM_ID:Windows>:bcrypt>
+     $<TARGET_NAME_IF_EXISTS:USDT::headers>
+diff --git a/src/kernel/chainparams.cpp b/src/kernel/chainparams.cpp
+index 728a9e7..bbf422e 100644
+--- a/src/kernel/chainparams.cpp
++++ b/src/kernel/chainparams.cpp
+@@ -748,7 +748,7 @@ std::optional<std::string> CheckQuagentumConsensus(const Consensus::Params& c)
+ /**
+  * The Quagentum chains share one set of rules; they differ only in names, ports, prefixes, first
+  * block, founding addresses and seeds.
+- *  - lab:      private test network ("coinlab" is a placeholder name in its first block).
++ *  - lab:      private test network.
+  *  - labreg:   the lab rules with a trivial difficulty, short periods and mockable time.
+  *  - qgtmtest: the public test network.
+  *  - qgtm:     the main network.
+@@ -856,9 +856,9 @@ public:
+             m_launched = launch->final;
+         } else {
+             const uint32_t genesis_bits{fast ? 0x207fffffU : 0x1f400000U};
+-            genesis = CreateGenesisBlock("coinlab emission test 19/Dec/2026", CScript() << OP_RETURN, 1797331402, fast ? 0 : 1904, genesis_bits, 4, 0);
++            genesis = CreateGenesisBlock("quagentum emission test 19/Dec/2026", CScript() << OP_RETURN, 1797331402, fast ? 0 : 2444, genesis_bits, 4, 0);
+             consensus.hashGenesisBlock = genesis.GetHash();
+-            assert(consensus.hashGenesisBlock == (fast ? uint256{"89d230edfe01d1e26b2bc6ab9a606eda6b057de3e240606dbd10ed78bd013362"} : uint256{"9ca8e55ddb270056efd39a3b3d2e76b154022e48e8178b7955ac595f6c981e91"}));
++            assert(consensus.hashGenesisBlock == (fast ? uint256{"8bb8abfd2136901a53ad7aeddccf01db13b1023c229b726f5bcb8799923d4e66"} : uint256{"d2af29bf4f65736f98f94748a1a35ffdb2212dac0dccd8bb3165c3f9c149abe6"}));
+             // No built-in seeds: a lab network is private. -labdnsseed / -labfixedseed name its first peers.
+             vSeeds = options.dns_seeds;
+             vFixedSeeds = options.fixed_seeds;
+diff --git a/src/script/pqsig.cpp b/src/script/pqsig.cpp
+index acb52b3..5ddaf2a 100644
+--- a/src/script/pqsig.cpp
++++ b/src/script/pqsig.cpp
+@@ -51,7 +51,7 @@ bool PQVerify(PQScheme scheme, std::span<const unsigned char> msg, std::span<con
+     const PQSchemeInfo& info{GetPQSchemeInfo(scheme)};
+     if (sig.size() != info.sig_size || pubkey.size() != info.pubkey_size) return false;
+     if (scheme == PQScheme::MLDSA44) {
+-        return coinlab_mldsa44_verify(sig.data(), msg.data(), msg.size(), nullptr, 0, pubkey.data()) == 0;
++        return quagentum_mldsa44_verify(sig.data(), msg.data(), msg.size(), nullptr, 0, pubkey.data()) == 0;
+     }
+     return slh_verify(msg.data(), msg.size(), sig.data(), sig.size(), nullptr, 0, pubkey.data(), &slh_dsa_sha2_128s) == 1;
+ }
+@@ -61,7 +61,7 @@ bool PQKeyFromSeed(PQScheme scheme, std::span<const unsigned char> seed, std::ve
+     const PQSchemeInfo& info{GetPQSchemeInfo(scheme)};
+     if (seed.size() != info.seed_size || seckey.size() != info.seckey_size) return false;
+     pubkey.resize(info.pubkey_size);
+-    if (scheme == PQScheme::MLDSA44) return coinlab_mldsa44_keypair_internal(pubkey.data(), seckey.data(), seed.data()) == 0;
++    if (scheme == PQScheme::MLDSA44) return quagentum_mldsa44_keypair_internal(pubkey.data(), seckey.data(), seed.data()) == 0;
+     return slh_keygen_internal(seckey.data(), pubkey.data(), seed.data(), seed.data() + 16, seed.data() + 32, &slh_dsa_sha2_128s) == 0;
+ }
+ 
+@@ -71,7 +71,7 @@ bool PQSign(PQScheme scheme, std::span<const unsigned char> msg, std::span<const
+     if (seckey.size() != info.seckey_size || rnd.size() != 32) return false;
+     sig.resize(info.sig_size);
+     const bool made{scheme == PQScheme::MLDSA44
+-        ? coinlab_mldsa44_signature_internal(sig.data(), msg.data(), msg.size(), PURE_PREFIX, sizeof(PURE_PREFIX), rnd.data(), seckey.data(), 0) == 0
++        ? quagentum_mldsa44_signature_internal(sig.data(), msg.data(), msg.size(), PURE_PREFIX, sizeof(PURE_PREFIX), rnd.data(), seckey.data(), 0) == 0
+         : slh_sign(sig.data(), msg.data(), msg.size(), nullptr, 0, seckey.data(), rnd.data(), &slh_dsa_sha2_128s) == info.sig_size};
+     if (made && PQVerify(scheme, msg, sig, pubkey)) return true;
+     sig.clear();
+diff --git a/src/test/lab_tests.cpp b/src/test/lab_tests.cpp
+index 6a151bf..206ed1b 100644
+--- a/src/test/lab_tests.cpp
++++ b/src/test/lab_tests.cpp
+@@ -270,7 +270,7 @@ BOOST_AUTO_TEST_CASE(randomx_known_answer)
+     // Computed with the official RandomX v1.2.3 source and only the Argon2 salt changed. Every
+     // platform and both the interpreter and the compiled path must produce this exact value,
+     // or nodes would disagree about which blocks are valid.
+-    const std::string key{"coinlab known answer key"}, input{"coinlab known answer input"};
++    const std::string key{"quagentum known answer key"}, input{"quagentum known answer input"};
+     for (const randomx_flags flags : {RANDOMX_FLAG_DEFAULT, randomx_get_flags()}) {
+         randomx_cache* cache{randomx_alloc_cache(flags)};
+         BOOST_REQUIRE(cache);
+@@ -281,7 +281,7 @@ BOOST_AUTO_TEST_CASE(randomx_known_answer)
+         randomx_calculate_hash(vm, input.data(), input.size(), out.data());
+         randomx_destroy_vm(vm);
+         randomx_release_cache(cache);
+-        BOOST_CHECK_EQUAL(HexStr(out), "0efc24706ef5638f3a75afd86081660d2487bff6f860bf3075ad59476272439c");
++        BOOST_CHECK_EQUAL(HexStr(out), "4a679fd1f2a9d6e02d94770ee5e9f09a62ff7b126bcca22d987fcf07851e7b85");
+     }
+ }
+ 
+-- 
+2.43.0
+

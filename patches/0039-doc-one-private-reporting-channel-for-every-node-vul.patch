@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Mon, 28 Dec 2026 13:58:34 +0000
+Subject: [PATCH 39/46] doc: one private reporting channel for every node
+ vulnerability
+
+Reports of bugs inherited unchanged from Bitcoin Core also come to us; we pass them on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ SECURITY.md | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/SECURITY.md b/SECURITY.md
+index 524eb28..b81ca97 100644
+--- a/SECURITY.md
++++ b/SECURITY.md
+@@ -6,5 +6,6 @@ Report vulnerabilities in it through **GitHub private vulnerability reporting**
+ repository, as described in `SECURITY.md` at the top of that repository. Do not report them to the
+ Bitcoin Core project or its security address: they do not run Quagentum and cannot fix it.
+ 
+-A bug that exists unchanged in upstream Bitcoin Core should be reported to Bitcoin Core
+-(https://bitcoincore.org/en/contact/). We follow their advisories and ship their fixes.
++This is the only channel, for every vulnerability, including one in code taken unchanged from
++Bitcoin Core. You do not need to contact anyone else. (If a report also affects Bitcoin Core,
++coordinating with that project is our job, not yours.)
+-- 
+2.43.0
+

@@ -1,0 +1,620 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Sun, 27 Dec 2026 02:55:50 +0000
+Subject: [PATCH 32/46] qt: show Quagentum names, QGTM units and the qgtm: URI
+ scheme
+
+The GUI kept Bitcoin's wording: BTC/mBTC/bits units, "Bitcoin address",
+"Bitcoin network" and the bitcoin: payment URI. A qgtm address in a
+bitcoin: link would be offered to Bitcoin wallets, and a Quagentum wallet
+would claim bitcoin: links. Display text only; identifiers, settings keys
+and the PSBT format are unchanged. The intro dialog now gives the year of
+the network's own genesis block instead of 2009.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/qt/addressbookpage.cpp              |  4 ++--
+ src/qt/bitcoin.cpp                      |  2 +-
+ src/qt/bitcoinaddressvalidator.cpp      |  2 +-
+ src/qt/bitcoingui.cpp                   | 18 +++++++--------
+ src/qt/bitcoinunits.cpp                 | 14 ++++++------
+ src/qt/editaddressdialog.cpp            |  2 +-
+ src/qt/forms/debugwindow.ui             |  2 +-
+ src/qt/forms/optionsdialog.ui           |  6 ++---
+ src/qt/forms/overviewpage.ui            |  4 ++--
+ src/qt/forms/receivecoinsdialog.ui      |  2 +-
+ src/qt/forms/sendcoinsentry.ui          |  4 ++--
+ src/qt/forms/signverifymessagedialog.ui |  8 +++----
+ src/qt/guiutil.cpp                      |  8 +++----
+ src/qt/intro.cpp                        |  7 +++---
+ src/qt/paymentserver.cpp                | 16 ++++++-------
+ src/qt/sendcoinsdialog.cpp              |  8 +++----
+ src/qt/test/uritests.cpp                | 30 ++++++++++++-------------
+ src/qt/test/wallettests.cpp             |  2 +-
+ 18 files changed, 70 insertions(+), 69 deletions(-)
+
+diff --git a/src/qt/addressbookpage.cpp b/src/qt/addressbookpage.cpp
+index aeeb570..9efda77 100644
+--- a/src/qt/addressbookpage.cpp
++++ b/src/qt/addressbookpage.cpp
+@@ -84,12 +84,12 @@ AddressBookPage::AddressBookPage(const PlatformStyle *platformStyle, Mode _mode,
+     switch(tab)
+     {
+     case SendingTab:
+-        ui->labelExplanation->setText(tr("These are your Bitcoin addresses for sending payments. Always check the amount and the receiving address before sending coins."));
++        ui->labelExplanation->setText(tr("These are your Quagentum addresses for sending payments. Always check the amount and the receiving address before sending coins."));
+         ui->deleteAddress->setVisible(true);
+         ui->newAddress->setVisible(true);
+         break;
+     case ReceivingTab:
+-        ui->labelExplanation->setText(tr("These are your Bitcoin addresses for receiving payments. Use the 'Create new receiving address' button in the receive tab to create new addresses.\nSigning is only possible with addresses of the type 'legacy'."));
++        ui->labelExplanation->setText(tr("These are your Quagentum addresses for receiving payments. Use the 'Create new receiving address' button in the receive tab to create new addresses.\nSigning is only possible with addresses of the type 'legacy'."));
+         ui->deleteAddress->setVisible(false);
+         ui->newAddress->setVisible(false);
+         break;
+diff --git a/src/qt/bitcoin.cpp b/src/qt/bitcoin.cpp
+index 92c815f..447b9e0 100644
+--- a/src/qt/bitcoin.cpp
++++ b/src/qt/bitcoin.cpp
+@@ -417,7 +417,7 @@ void BitcoinApplication::initializeResult(bool success, interfaces::BlockAndHead
+ 
+ #ifdef ENABLE_WALLET
+     // Now that initialization/startup is done, process any command-line
+-    // bitcoin: URIs or payment requests:
++    // qgtm: URIs or payment requests:
+     if (paymentServer) {
+         connect(paymentServer, &PaymentServer::receivedPaymentRequest, window, &BitcoinGUI::handlePaymentRequest);
+         connect(window, &BitcoinGUI::receivedURI, paymentServer, &PaymentServer::handleURIOrFile);
+diff --git a/src/qt/bitcoinaddressvalidator.cpp b/src/qt/bitcoinaddressvalidator.cpp
+index fa9ba7b..0450ee2 100644
+--- a/src/qt/bitcoinaddressvalidator.cpp
++++ b/src/qt/bitcoinaddressvalidator.cpp
+@@ -88,7 +88,7 @@ BitcoinAddressCheckValidator::BitcoinAddressCheckValidator(QObject *parent) :
+ QValidator::State BitcoinAddressCheckValidator::validate(QString &input, int &pos) const
+ {
+     Q_UNUSED(pos);
+-    // Validate the passed Bitcoin address
++    // Validate the passed Quagentum address
+     if (IsValidDestinationString(input.toStdString())) {
+         return QValidator::Acceptable;
+     }
+diff --git a/src/qt/bitcoingui.cpp b/src/qt/bitcoingui.cpp
+index 96ea3f4..9f1c0de 100644
+--- a/src/qt/bitcoingui.cpp
++++ b/src/qt/bitcoingui.cpp
+@@ -263,14 +263,14 @@ void BitcoinGUI::createActions()
+     tabGroup->addAction(overviewAction);
+ 
+     sendCoinsAction = new QAction(platformStyle->SingleColorIcon(":/icons/send"), tr("&Send"), this);
+-    sendCoinsAction->setStatusTip(tr("Send coins to a Bitcoin address"));
++    sendCoinsAction->setStatusTip(tr("Send coins to a Quagentum address"));
+     sendCoinsAction->setToolTip(sendCoinsAction->statusTip());
+     sendCoinsAction->setCheckable(true);
+     sendCoinsAction->setShortcut(QKeySequence(QStringLiteral("Alt+2")));
+     tabGroup->addAction(sendCoinsAction);
+ 
+     receiveCoinsAction = new QAction(platformStyle->SingleColorIcon(":/icons/receiving_addresses"), tr("&Receive"), this);
+-    receiveCoinsAction->setStatusTip(tr("Request payments (generates QR codes and bitcoin: URIs)"));
++    receiveCoinsAction->setStatusTip(tr("Request payments (generates QR codes and qgtm: URIs)"));
+     receiveCoinsAction->setToolTip(receiveCoinsAction->statusTip());
+     receiveCoinsAction->setCheckable(true);
+     receiveCoinsAction->setShortcut(QKeySequence(QStringLiteral("Alt+3")));
+@@ -320,13 +320,13 @@ void BitcoinGUI::createActions()
+     changePassphraseAction = new QAction(tr("&Change Passphrase…"), this);
+     changePassphraseAction->setStatusTip(tr("Change the passphrase used for wallet encryption"));
+     signMessageAction = new QAction(tr("Sign &message…"), this);
+-    signMessageAction->setStatusTip(tr("Sign messages with your Bitcoin addresses to prove you own them"));
++    signMessageAction->setStatusTip(tr("Sign messages with your Quagentum addresses to prove you own them"));
+     verifyMessageAction = new QAction(tr("&Verify message…"), this);
+-    verifyMessageAction->setStatusTip(tr("Verify messages to ensure they were signed with specified Bitcoin addresses"));
++    verifyMessageAction->setStatusTip(tr("Verify messages to ensure they were signed with specified Quagentum addresses"));
+     m_load_psbt_action = new QAction(tr("&Load PSBT from file…"), this);
+-    m_load_psbt_action->setStatusTip(tr("Load Partially Signed Bitcoin Transaction"));
++    m_load_psbt_action->setStatusTip(tr("Load Partially Signed Transaction"));
+     m_load_psbt_clipboard_action = new QAction(tr("Load PSBT from &clipboard…"), this);
+-    m_load_psbt_clipboard_action->setStatusTip(tr("Load Partially Signed Bitcoin Transaction from clipboard"));
++    m_load_psbt_clipboard_action->setStatusTip(tr("Load Partially Signed Transaction from clipboard"));
+ 
+     openRPCConsoleAction = new QAction(tr("Node window"), this);
+     openRPCConsoleAction->setStatusTip(tr("Open node debugging and diagnostic console"));
+@@ -340,7 +340,7 @@ void BitcoinGUI::createActions()
+     usedReceivingAddressesAction->setStatusTip(tr("Show the list of used receiving addresses and labels"));
+ 
+     openAction = new QAction(tr("Open &URI…"), this);
+-    openAction->setStatusTip(tr("Open a bitcoin: URI"));
++    openAction->setStatusTip(tr("Open a qgtm: URI"));
+ 
+     m_open_wallet_action = new QAction(tr("Open Wallet"), this);
+     m_open_wallet_action->setEnabled(false);
+@@ -370,7 +370,7 @@ void BitcoinGUI::createActions()
+ 
+     showHelpMessageAction = new QAction(tr("&Command-line options"), this);
+     showHelpMessageAction->setMenuRole(QAction::NoRole);
+-    showHelpMessageAction->setStatusTip(tr("Show the %1 help message to get a list with possible Bitcoin command-line options").arg(CLIENT_NAME));
++    showHelpMessageAction->setStatusTip(tr("Show the %1 help message to get a list with possible Quagentum command-line options").arg(CLIENT_NAME));
+ 
+     m_mask_values_action = new QAction(tr("&Mask values"), this);
+     m_mask_values_action->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_M));
+@@ -1062,7 +1062,7 @@ void BitcoinGUI::updateNetworkState()
+ 
+     if (m_node.getNetworkActive()) {
+         //: A substring of the tooltip.
+-        tooltip = tr("%n active connection(s) to Bitcoin network.", "", count);
++        tooltip = tr("%n active connection(s) to Quagentum network.", "", count);
+     } else {
+         //: A substring of the tooltip.
+         tooltip = tr("Network activity disabled.");
+diff --git a/src/qt/bitcoinunits.cpp b/src/qt/bitcoinunits.cpp
+index 767c618..df3b73b 100644
+--- a/src/qt/bitcoinunits.cpp
++++ b/src/qt/bitcoinunits.cpp
+@@ -31,9 +31,9 @@ QList<BitcoinUnit> BitcoinUnits::availableUnits()
+ QString BitcoinUnits::longName(Unit unit)
+ {
+     switch (unit) {
+-    case Unit::BTC: return QString("BTC");
+-    case Unit::mBTC: return QString("mBTC");
+-    case Unit::uBTC: return QString::fromUtf8("µBTC (bits)");
++    case Unit::BTC: return QString("QGTM");
++    case Unit::mBTC: return QString("mQGTM");
++    case Unit::uBTC: return QString::fromUtf8("µQGTM");
+     case Unit::SAT: return QString("Satoshi (sat)");
+     } // no default case, so the compiler can warn about missing cases
+     assert(false);
+@@ -44,7 +44,7 @@ QString BitcoinUnits::shortName(Unit unit)
+     switch (unit) {
+     case Unit::BTC: return longName(unit);
+     case Unit::mBTC: return longName(unit);
+-    case Unit::uBTC: return QString("bits");
++    case Unit::uBTC: return QString("µQGTM");
+     case Unit::SAT: return QString("sat");
+     } // no default case, so the compiler can warn about missing cases
+     assert(false);
+@@ -53,9 +53,9 @@ QString BitcoinUnits::shortName(Unit unit)
+ QString BitcoinUnits::description(Unit unit)
+ {
+     switch (unit) {
+-    case Unit::BTC: return QString("Bitcoins");
+-    case Unit::mBTC: return QString("Milli-Bitcoins (1 / 1" THIN_SP_UTF8 "000)");
+-    case Unit::uBTC: return QString("Micro-Bitcoins (bits) (1 / 1" THIN_SP_UTF8 "000" THIN_SP_UTF8 "000)");
++    case Unit::BTC: return QString("Quagentum (QGTM)");
++    case Unit::mBTC: return QString("Milli-QGTM (1 / 1" THIN_SP_UTF8 "000)");
++    case Unit::uBTC: return QString("Micro-QGTM (1 / 1" THIN_SP_UTF8 "000" THIN_SP_UTF8 "000)");
+     case Unit::SAT: return QString("Satoshi (sat) (1 / 100" THIN_SP_UTF8 "000" THIN_SP_UTF8 "000)");
+     } // no default case, so the compiler can warn about missing cases
+     assert(false);
+diff --git a/src/qt/editaddressdialog.cpp b/src/qt/editaddressdialog.cpp
+index dad7d6d..8bc6bbf 100644
+--- a/src/qt/editaddressdialog.cpp
++++ b/src/qt/editaddressdialog.cpp
+@@ -110,7 +110,7 @@ void EditAddressDialog::accept()
+             break;
+         case AddressTableModel::INVALID_ADDRESS:
+             QMessageBox::warning(this, windowTitle(),
+-                tr("The entered address \"%1\" is not a valid Bitcoin address.").arg(ui->addressEdit->text()),
++                tr("The entered address \"%1\" is not a valid Quagentum address.").arg(ui->addressEdit->text()),
+                 QMessageBox::Ok, QMessageBox::Ok);
+             break;
+         case AddressTableModel::DUPLICATE_ADDRESS:
+diff --git a/src/qt/forms/debugwindow.ui b/src/qt/forms/debugwindow.ui
+index 884e7f0..a0da430 100644
+--- a/src/qt/forms/debugwindow.ui
++++ b/src/qt/forms/debugwindow.ui
+@@ -279,7 +279,7 @@
+           <set>Qt::LinksAccessibleByMouse|Qt::TextSelectableByKeyboard|Qt::TextSelectableByMouse</set>
+          </property>
+          <property name="toolTip">
+-          <string>Network addresses that your Bitcoin node is currently using to communicate with other nodes.</string>
++          <string>Network addresses that your Quagentum node is currently using to communicate with other nodes.</string>
+          </property>
+         </widget>
+        </item>
+diff --git a/src/qt/forms/optionsdialog.ui b/src/qt/forms/optionsdialog.ui
+index 9ab6b12..9fce89e 100644
+--- a/src/qt/forms/optionsdialog.ui
++++ b/src/qt/forms/optionsdialog.ui
+@@ -318,7 +318,7 @@
+        <item>
+         <widget class="QCheckBox" name="mapPortNatpmp">
+          <property name="toolTip">
+-          <string>Automatically open the Bitcoin client port on the router. This only works when your router supports PCP or NAT-PMP and it is enabled. The external port could be random.</string>
++          <string>Automatically open the Quagentum client port on the router. This only works when your router supports PCP or NAT-PMP and it is enabled. The external port could be random.</string>
+          </property>
+          <property name="text">
+           <string>Map port using PCP or NA&amp;T-PMP</string>
+@@ -338,7 +338,7 @@
+        <item>
+         <widget class="QCheckBox" name="connectSocks">
+          <property name="toolTip">
+-          <string>Connect to the Bitcoin network through a SOCKS5 proxy.</string>
++          <string>Connect to the Quagentum network through a SOCKS5 proxy.</string>
+          </property>
+          <property name="text">
+           <string>&amp;Connect through SOCKS5 proxy (default proxy):</string>
+@@ -525,7 +525,7 @@
+        <item>
+         <widget class="QCheckBox" name="connectSocksTor">
+          <property name="toolTip">
+-          <string>Connect to the Bitcoin network through a separate SOCKS5 proxy for Tor onion services.</string>
++          <string>Connect to the Quagentum network through a separate SOCKS5 proxy for Tor onion services.</string>
+          </property>
+          <property name="text">
+           <string>Use separate SOCKS&amp;5 proxy to reach peers via Tor onion services:</string>
+diff --git a/src/qt/forms/overviewpage.ui b/src/qt/forms/overviewpage.ui
+index f44c26e..b34bed3 100644
+--- a/src/qt/forms/overviewpage.ui
++++ b/src/qt/forms/overviewpage.ui
+@@ -73,7 +73,7 @@
+                </size>
+               </property>
+               <property name="toolTip">
+-               <string>The displayed information may be out of date. Your wallet automatically synchronizes with the Bitcoin network after a connection is established, but this process has not completed yet.</string>
++               <string>The displayed information may be out of date. Your wallet automatically synchronizes with the Quagentum network after a connection is established, but this process has not completed yet.</string>
+               </property>
+               <property name="text">
+                <string/>
+@@ -293,7 +293,7 @@
+                </size>
+               </property>
+               <property name="toolTip">
+-               <string>The displayed information may be out of date. Your wallet automatically synchronizes with the Bitcoin network after a connection is established, but this process has not completed yet.</string>
++               <string>The displayed information may be out of date. Your wallet automatically synchronizes with the Quagentum network after a connection is established, but this process has not completed yet.</string>
+               </property>
+               <property name="text">
+                <string/>
+diff --git a/src/qt/forms/receivecoinsdialog.ui b/src/qt/forms/receivecoinsdialog.ui
+index 7590dd5..2679065 100644
+--- a/src/qt/forms/receivecoinsdialog.ui
++++ b/src/qt/forms/receivecoinsdialog.ui
+@@ -47,7 +47,7 @@
+         <item row="6" column="0">
+          <widget class="QLabel" name="label_3">
+           <property name="toolTip">
+-           <string>An optional message to attach to the payment request, which will be displayed when the request is opened. Note: The message will not be sent with the payment over the Bitcoin network.</string>
++           <string>An optional message to attach to the payment request, which will be displayed when the request is opened. Note: The message will not be sent with the payment over the Quagentum network.</string>
+           </property>
+           <property name="text">
+            <string>&amp;Message:</string>
+diff --git a/src/qt/forms/sendcoinsentry.ui b/src/qt/forms/sendcoinsentry.ui
+index ffebc31..1a01834 100644
+--- a/src/qt/forms/sendcoinsentry.ui
++++ b/src/qt/forms/sendcoinsentry.ui
+@@ -50,7 +50,7 @@
+      <item>
+       <widget class="QValidatedLineEdit" name="payTo">
+        <property name="toolTip">
+-        <string>The Bitcoin address to send the payment to</string>
++        <string>The Quagentum address to send the payment to</string>
+        </property>
+       </widget>
+      </item>
+@@ -199,7 +199,7 @@
+    <item row="3" column="1">
+     <widget class="QLabel" name="messageTextLabel">
+      <property name="toolTip">
+-      <string>A message that was attached to the bitcoin: URI which will be stored with the transaction for your reference. Note: This message will not be sent over the Bitcoin network.</string>
++      <string>A message that was attached to the qgtm: URI which will be stored with the transaction for your reference. Note: This message will not be sent over the Quagentum network.</string>
+      </property>
+      <property name="textFormat">
+       <enum>Qt::PlainText</enum>
+diff --git a/src/qt/forms/signverifymessagedialog.ui b/src/qt/forms/signverifymessagedialog.ui
+index eacc7df..95c3452 100644
+--- a/src/qt/forms/signverifymessagedialog.ui
++++ b/src/qt/forms/signverifymessagedialog.ui
+@@ -48,7 +48,7 @@
+          <item>
+           <widget class="QValidatedLineEdit" name="addressIn_SM">
+            <property name="toolTip">
+-            <string>The Bitcoin address to sign the message with</string>
++            <string>The Quagentum address to sign the message with</string>
+            </property>
+           </widget>
+          </item>
+@@ -158,7 +158,7 @@
+          <item>
+           <widget class="QPushButton" name="signMessageButton_SM">
+            <property name="toolTip">
+-            <string>Sign the message to prove you own this Bitcoin address</string>
++            <string>Sign the message to prove you own this Quagentum address</string>
+            </property>
+            <property name="text">
+             <string>Sign &amp;Message</string>
+@@ -264,7 +264,7 @@
+          <item>
+           <widget class="QValidatedLineEdit" name="addressIn_VM">
+            <property name="toolTip">
+-            <string>The Bitcoin address the message was signed with</string>
++            <string>The Quagentum address the message was signed with</string>
+            </property>
+           </widget>
+          </item>
+@@ -315,7 +315,7 @@
+          <item>
+           <widget class="QPushButton" name="verifyMessageButton_VM">
+            <property name="toolTip">
+-            <string>Verify the message to ensure it was signed with the specified Bitcoin address</string>
++            <string>Verify the message to ensure it was signed with the specified Quagentum address</string>
+            </property>
+            <property name="text">
+             <string>Verify &amp;Message</string>
+diff --git a/src/qt/guiutil.cpp b/src/qt/guiutil.cpp
+index 1619227..ebcf325 100644
+--- a/src/qt/guiutil.cpp
++++ b/src/qt/guiutil.cpp
+@@ -135,7 +135,7 @@ void setupAddressWidget(QValidatedLineEdit *widget, QWidget *parent)
+     widget->setFont(fixedPitchFont());
+     // We don't want translators to use own addresses in translations
+     // and this is the only place, where this address is supplied.
+-    widget->setPlaceholderText(QObject::tr("Enter a Bitcoin address (e.g. %1)").arg(
++    widget->setPlaceholderText(QObject::tr("Enter a Quagentum address (e.g. %1)").arg(
+         QString::fromStdString(DummyAddress(Params()))));
+     widget->setValidator(new BitcoinAddressEntryValidator(parent));
+     widget->setCheckValidator(new BitcoinAddressCheckValidator(parent));
+@@ -148,8 +148,8 @@ void AddButtonShortcut(QAbstractButton* button, const QKeySequence& shortcut)
+ 
+ bool parseBitcoinURI(const QUrl &uri, SendCoinsRecipient *out)
+ {
+-    // return if URI is not valid or is no bitcoin: URI
+-    if(!uri.isValid() || uri.scheme() != QString("bitcoin"))
++    // return if URI is not valid or is no qgtm: URI
++    if(!uri.isValid() || uri.scheme() != QString("qgtm"))
+         return false;
+ 
+     SendCoinsRecipient rv;
+@@ -212,7 +212,7 @@ QString formatBitcoinURI(const SendCoinsRecipient &info)
+ {
+     bool bech_32 = info.address.startsWith(QString::fromStdString(Params().Bech32HRP() + "1"));
+ 
+-    QString ret = QString("bitcoin:%1").arg(bech_32 ? info.address.toUpper() : info.address);
++    QString ret = QString("qgtm:%1").arg(bech_32 ? info.address.toUpper() : info.address);
+     int paramCount = 0;
+ 
+     if (info.amount)
+diff --git a/src/qt/intro.cpp b/src/qt/intro.cpp
+index 91078b7..0ccaa67 100644
+--- a/src/qt/intro.cpp
++++ b/src/qt/intro.cpp
+@@ -20,6 +20,7 @@
+ #include <util/fs_helpers.h>
+ #include <validation.h>
+ 
++#include <QDateTime>
+ #include <QFileDialog>
+ #include <QSettings>
+ #include <QMessageBox>
+@@ -50,8 +51,8 @@ Intro::Intro(QWidget *parent, int64_t blockchain_size_gb, int64_t chain_state_si
+     ui->lblExplanation1->setText(ui->lblExplanation1->text()
+         .arg(CLIENT_NAME)
+         .arg(m_blockchain_size_gb)
+-        .arg(2009)
+-        .arg(tr("Bitcoin"))
++        .arg(QDateTime::fromSecsSinceEpoch(Params().GenesisBlock().GetBlockTime()).toUTC().date().year())
++        .arg(CLIENT_NAME)
+     );
+     ui->lblExplanation2->setText(ui->lblExplanation2->text().arg(CLIENT_NAME));
+ 
+@@ -306,7 +307,7 @@ void Intro::UpdatePruneLabels(bool prune_checked)
+         //: Explanatory text on the capability of the current prune target.
+         tr("(sufficient to restore backups %n day(s) old)", "", expected_backup_days));
+     ui->sizeWarningLabel->setText(
+-        tr("%1 will download and store a copy of the Bitcoin block chain.").arg(CLIENT_NAME) + " " +
++        tr("%1 will download and store a copy of the Quagentum block chain.").arg(CLIENT_NAME) + " " +
+         storageRequiresMsg.arg(m_required_space_gb) + " " +
+         tr("The wallet will also be stored in this directory.")
+     );
+diff --git a/src/qt/paymentserver.cpp b/src/qt/paymentserver.cpp
+index 281587a..5e2c63a 100644
+--- a/src/qt/paymentserver.cpp
++++ b/src/qt/paymentserver.cpp
+@@ -33,7 +33,7 @@
+ #include <QUrlQuery>
+ 
+ const int BITCOIN_IPC_CONNECT_TIMEOUT = 1000; // milliseconds
+-const QString BITCOIN_IPC_PREFIX("bitcoin:");
++const QString BITCOIN_IPC_PREFIX("qgtm:");
+ 
+ //
+ // Create a name that is unique for:
+@@ -76,7 +76,7 @@ void PaymentServer::ipcParseCommandLine(int argc, char* argv[])
+         QString arg(argv[i]);
+         if (arg.startsWith("-")) continue;
+ 
+-        if (arg.startsWith(BITCOIN_IPC_PREFIX, Qt::CaseInsensitive)) // bitcoin: URI
++        if (arg.startsWith(BITCOIN_IPC_PREFIX, Qt::CaseInsensitive)) // qgtm: URI
+         {
+             savedPaymentRequests.insert(arg);
+         }
+@@ -143,7 +143,7 @@ PaymentServer::PaymentServer(QObject* parent, bool startLocalServer)
+         if (!uriServer->listen(name)) {
+             // constructor is called early in init, so don't use "Q_EMIT message()" here
+             QMessageBox::critical(nullptr, tr("Payment request error"),
+-                tr("Cannot start bitcoin: click-to-pay handler"));
++                tr("Cannot start qgtm: click-to-pay handler"));
+         }
+         else {
+             connect(uriServer, &QLocalServer::newConnection, this, &PaymentServer::handleURIConnection);
+@@ -154,7 +154,7 @@ PaymentServer::PaymentServer(QObject* parent, bool startLocalServer)
+ PaymentServer::~PaymentServer() = default;
+ 
+ //
+-// OSX-specific way of handling bitcoin: URIs
++// OSX-specific way of handling qgtm: URIs
+ //
+ bool PaymentServer::eventFilter(QObject *object, QEvent *event)
+ {
+@@ -189,12 +189,12 @@ void PaymentServer::handleURIOrFile(const QString& s)
+         return;
+     }
+ 
+-    if (s.startsWith("bitcoin://", Qt::CaseInsensitive))
++    if (s.startsWith("qgtm://", Qt::CaseInsensitive))
+     {
+-        Q_EMIT message(tr("URI handling"), tr("'bitcoin://' is not a valid URI. Use 'bitcoin:' instead."),
++        Q_EMIT message(tr("URI handling"), tr("'qgtm://' is not a valid URI. Use 'qgtm:' instead."),
+             CClientUIInterface::MSG_ERROR);
+     }
+-    else if (s.startsWith(BITCOIN_IPC_PREFIX, Qt::CaseInsensitive)) // bitcoin: URI
++    else if (s.startsWith(BITCOIN_IPC_PREFIX, Qt::CaseInsensitive)) // qgtm: URI
+     {
+         QUrlQuery uri((QUrl(s)));
+         // normal URI
+@@ -221,7 +221,7 @@ void PaymentServer::handleURIOrFile(const QString& s)
+             }
+             else
+                 Q_EMIT message(tr("URI handling"),
+-                    tr("URI cannot be parsed! This can be caused by an invalid Bitcoin address or malformed URI parameters."),
++                    tr("URI cannot be parsed! This can be caused by an invalid Quagentum address or malformed URI parameters."),
+                     CClientUIInterface::ICON_WARNING);
+ 
+             return;
+diff --git a/src/qt/sendcoinsdialog.cpp b/src/qt/sendcoinsdialog.cpp
+index d4a6398..1a41bf6 100644
+--- a/src/qt/sendcoinsdialog.cpp
++++ b/src/qt/sendcoinsdialog.cpp
+@@ -211,7 +211,7 @@ void SendCoinsDialog::setModel(WalletModel *_model)
+             }
+         } else if (model->wallet().privateKeysDisabled()) {
+             ui->sendButton->setText(tr("Cr&eate Unsigned"));
+-            ui->sendButton->setToolTip(tr("Creates a Partially Signed Bitcoin Transaction (PSBT) for use with e.g. an offline %1 wallet, or a PSBT-compatible hardware wallet.").arg(CLIENT_NAME));
++            ui->sendButton->setToolTip(tr("Creates a Partially Signed Transaction (PSBT) for use with e.g. an offline %1 wallet, or a PSBT-compatible hardware wallet.").arg(CLIENT_NAME));
+         }
+ 
+         // set the smartfee-sliders default value (wallets default conf.target or last stored value)
+@@ -333,12 +333,12 @@ bool SendCoinsDialog::PrepareSendText(QString& question_string, QString& informa
+         /*: Text to inform a user attempting to create a transaction of their current options. At this stage,
+             a user can only create a PSBT. This string is displayed when private keys are disabled and an external
+             signer is not available. */
+-        question_string.append(tr("Please, review your transaction proposal. This will produce a Partially Signed Bitcoin Transaction (PSBT) which you can save or copy and then sign with e.g. an offline %1 wallet, or a PSBT-compatible hardware wallet.").arg(CLIENT_NAME));
++        question_string.append(tr("Please, review your transaction proposal. This will produce a Partially Signed Transaction (PSBT) which you can save or copy and then sign with e.g. an offline %1 wallet, or a PSBT-compatible hardware wallet.").arg(CLIENT_NAME));
+     } else if (model->getOptionsModel()->getEnablePSBTControls()) {
+         /*: Text to inform a user attempting to create a transaction of their current options. At this stage,
+             a user can send their transaction or create a PSBT. This string is displayed when both private keys
+             and PSBT controls are enabled. */
+-        question_string.append(tr("Please, review your transaction. You can create and send this transaction or create a Partially Signed Bitcoin Transaction (PSBT), which you can save or copy and then sign with, e.g., an offline %1 wallet, or a PSBT-compatible hardware wallet.").arg(CLIENT_NAME));
++        question_string.append(tr("Please, review your transaction. You can create and send this transaction or create a Partially Signed Transaction (PSBT), which you can save or copy and then sign with, e.g., an offline %1 wallet, or a PSBT-compatible hardware wallet.").arg(CLIENT_NAME));
+     } else {
+         /*: Text to prompt a user to review the details of the transaction they are attempting to send. */
+         question_string.append(tr("Please, review your transaction."));
+@@ -973,7 +973,7 @@ void SendCoinsDialog::coinControlChangeEdited(const QString& text)
+         }
+         else if (!IsValidDestination(dest)) // Invalid address
+         {
+-            ui->labelCoinControlChangeLabel->setText(tr("Warning: Invalid Bitcoin address"));
++            ui->labelCoinControlChangeLabel->setText(tr("Warning: Invalid Quagentum address"));
+         }
+         else // Valid address
+         {
+diff --git a/src/qt/test/uritests.cpp b/src/qt/test/uritests.cpp
+index 183de4c..5663321 100644
+--- a/src/qt/test/uritests.cpp
++++ b/src/qt/test/uritests.cpp
+@@ -13,78 +13,78 @@ void URITests::uriTests()
+ {
+     SendCoinsRecipient rv;
+     QUrl uri;
+-    uri.setUrl(QString("bitcoin:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?req-dontexist="));
++    uri.setUrl(QString("qgtm:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?req-dontexist="));
+     QVERIFY(!GUIUtil::parseBitcoinURI(uri, &rv));
+ 
+-    uri.setUrl(QString("bitcoin:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?dontexist="));
++    uri.setUrl(QString("qgtm:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?dontexist="));
+     QVERIFY(GUIUtil::parseBitcoinURI(uri, &rv));
+     QVERIFY(rv.address == QString("175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W"));
+     QVERIFY(rv.label == QString());
+     QVERIFY(rv.amount == 0);
+ 
+-    uri.setUrl(QString("bitcoin:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?label=Wikipedia Example Address"));
++    uri.setUrl(QString("qgtm:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?label=Wikipedia Example Address"));
+     QVERIFY(GUIUtil::parseBitcoinURI(uri, &rv));
+     QVERIFY(rv.address == QString("175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W"));
+     QVERIFY(rv.label == QString("Wikipedia Example Address"));
+     QVERIFY(rv.amount == 0);
+ 
+-    uri.setUrl(QString("bitcoin:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?amount=0.001"));
++    uri.setUrl(QString("qgtm:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?amount=0.001"));
+     QVERIFY(GUIUtil::parseBitcoinURI(uri, &rv));
+     QVERIFY(rv.address == QString("175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W"));
+     QVERIFY(rv.label == QString());
+     QVERIFY(rv.amount == 100000);
+ 
+-    uri.setUrl(QString("bitcoin:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?amount=1.001"));
++    uri.setUrl(QString("qgtm:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?amount=1.001"));
+     QVERIFY(GUIUtil::parseBitcoinURI(uri, &rv));
+     QVERIFY(rv.address == QString("175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W"));
+     QVERIFY(rv.label == QString());
+     QVERIFY(rv.amount == 100100000);
+ 
+-    uri.setUrl(QString("bitcoin:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?amount=100&label=Wikipedia Example"));
++    uri.setUrl(QString("qgtm:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?amount=100&label=Wikipedia Example"));
+     QVERIFY(GUIUtil::parseBitcoinURI(uri, &rv));
+     QVERIFY(rv.address == QString("175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W"));
+     QVERIFY(rv.amount == 10000000000LL);
+     QVERIFY(rv.label == QString("Wikipedia Example"));
+ 
+-    uri.setUrl(QString("bitcoin:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?message=Wikipedia Example Address"));
++    uri.setUrl(QString("qgtm:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?message=Wikipedia Example Address"));
+     QVERIFY(GUIUtil::parseBitcoinURI(uri, &rv));
+     QVERIFY(rv.address == QString("175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W"));
+     QVERIFY(rv.label == QString());
+ 
+-    QVERIFY(GUIUtil::parseBitcoinURI("bitcoin:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?message=Wikipedia Example Address", &rv));
++    QVERIFY(GUIUtil::parseBitcoinURI("qgtm:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?message=Wikipedia Example Address", &rv));
+     QVERIFY(rv.address == QString("175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W"));
+     QVERIFY(rv.label == QString());
+ 
+-    uri.setUrl(QString("bitcoin:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?req-message=Wikipedia Example Address"));
++    uri.setUrl(QString("qgtm:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?req-message=Wikipedia Example Address"));
+     QVERIFY(GUIUtil::parseBitcoinURI(uri, &rv));
+ 
+     // Commas in amounts are not allowed.
+-    uri.setUrl(QString("bitcoin:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?amount=1,000&label=Wikipedia Example"));
++    uri.setUrl(QString("qgtm:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?amount=1,000&label=Wikipedia Example"));
+     QVERIFY(!GUIUtil::parseBitcoinURI(uri, &rv));
+ 
+-    uri.setUrl(QString("bitcoin:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?amount=1,000.0&label=Wikipedia Example"));
++    uri.setUrl(QString("qgtm:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?amount=1,000.0&label=Wikipedia Example"));
+     QVERIFY(!GUIUtil::parseBitcoinURI(uri, &rv));
+ 
+     // There are two amount specifications. The last value wins.
+-    uri.setUrl(QString("bitcoin:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?amount=100&amount=200&label=Wikipedia Example"));
++    uri.setUrl(QString("qgtm:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?amount=100&amount=200&label=Wikipedia Example"));
+     QVERIFY(GUIUtil::parseBitcoinURI(uri, &rv));
+     QVERIFY(rv.address == QString("175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W"));
+     QVERIFY(rv.amount == 20000000000LL);
+     QVERIFY(rv.label == QString("Wikipedia Example"));
+ 
+     // The first amount value is correct. However, the second amount value is not valid. Hence, the URI is not valid.
+-    uri.setUrl(QString("bitcoin:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?amount=100&amount=1,000&label=Wikipedia Example"));
++    uri.setUrl(QString("qgtm:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?amount=100&amount=1,000&label=Wikipedia Example"));
+     QVERIFY(!GUIUtil::parseBitcoinURI(uri, &rv));
+ 
+     // Test label containing a question mark ('?').
+-    uri.setUrl(QString("bitcoin:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?amount=100&label=?"));
++    uri.setUrl(QString("qgtm:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?amount=100&label=?"));
+     QVERIFY(GUIUtil::parseBitcoinURI(uri, &rv));
+     QVERIFY(rv.address == QString("175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W"));
+     QVERIFY(rv.amount == 10000000000LL);
+     QVERIFY(rv.label == QString("?"));
+ 
+     // Escape sequences are not supported.
+-    uri.setUrl(QString("bitcoin:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?amount=100&label=%3F"));
++    uri.setUrl(QString("qgtm:175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W?amount=100&label=%3F"));
+     QVERIFY(GUIUtil::parseBitcoinURI(uri, &rv));
+     QVERIFY(rv.address == QString("175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W"));
+     QVERIFY(rv.amount == 10000000000LL);
+diff --git a/src/qt/test/wallettests.cpp b/src/qt/test/wallettests.cpp
+index 19b2565..98d5f35 100644
+--- a/src/qt/test/wallettests.cpp
++++ b/src/qt/test/wallettests.cpp
+@@ -329,7 +329,7 @@ void TestGUI(interfaces::Node& node, const std::shared_ptr<CWallet>& wallet)
+             QCOMPARE(receiveRequestDialog->QObject::findChild<QLabel*>("payment_header")->text(), QString("Payment information"));
+             QCOMPARE(receiveRequestDialog->QObject::findChild<QLabel*>("uri_tag")->text(), QString("URI:"));
+             QString uri = receiveRequestDialog->QObject::findChild<QLabel*>("uri_content")->text();
+-            QCOMPARE(uri.count("bitcoin:"), 2);
++            QCOMPARE(uri.count("qgtm:"), 2);
+             QCOMPARE(receiveRequestDialog->QObject::findChild<QLabel*>("address_tag")->text(), QString("Address:"));
+             QVERIFY(address.isEmpty());
+             address = receiveRequestDialog->QObject::findChild<QLabel*>("address_content")->text();
+-- 
+2.43.0
+

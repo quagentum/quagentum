@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Quagentum icon (original): a "Q" ring around a 3x3 lattice — lattice cryptography, mined by agents. -->
+  <rect x="32" y="32" width="960" height="960" rx="200" fill="#0f2a3d"/>
+  <circle cx="500" cy="490" r="300" fill="none" stroke="#e8f1f5" stroke-width="84"/>
+  <path d="M700 690 L850 850" stroke="#36c2a8" stroke-width="96" stroke-linecap="round"/>
+  <g fill="#36c2a8">
+    <circle cx="400" cy="390" r="40"/><circle cx="500" cy="390" r="40"/><circle cx="600" cy="390" r="40"/>
+    <circle cx="400" cy="490" r="40"/><circle cx="500" cy="490" r="52" fill="#e8f1f5"/><circle cx="600" cy="490" r="40"/>
+    <circle cx="400" cy="590" r="40"/><circle cx="500" cy="590" r="40"/><circle cx="600" cy="590" r="40"/>
+  </g>
+</svg>

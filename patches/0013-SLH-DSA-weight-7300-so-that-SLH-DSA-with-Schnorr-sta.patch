@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Thu, 17 Dec 2026 05:27:47 +0000
+Subject: [PATCH 13/46] SLH-DSA weight 7300 so that SLH-DSA with Schnorr stays
+ spendable; test the exact weights
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/coinlab-pq.cpp         |  7 +++++--
+ src/script/pqsig.cpp       |  4 ++--
+ src/test/p2mr_pq_tests.cpp | 33 +++++++++++++++++++++++++++++++++
+ 3 files changed, 40 insertions(+), 4 deletions(-)
+
+diff --git a/src/coinlab-pq.cpp b/src/coinlab-pq.cpp
+index aa25280..372d85d 100644
+--- a/src/coinlab-pq.cpp
++++ b/src/coinlab-pq.cpp
+@@ -66,11 +66,14 @@ static constexpr std::streamsize MAX_LINE{1 << 16};
+ 
+ int main()
+ {
+-    // A fixed buffer: a string that grows would leave copies of the seeds behind.
++    // A fixed buffer: a string that grows would leave copies of the seeds behind. The buffer inside
++    // std::cin is not wiped, so this tool is for tests, not for keys that hold value.
+     std::vector<char, secure_allocator<char>> line(MAX_LINE);
+     std::string out;
+     while (std::cin.getline(line.data(), line.size())) {
+-        const bool ok{Handle(std::string_view{line.data()}, out)};
++        // gcount() includes the newline, except on a last line that has none.
++        const size_t len(std::cin.gcount() - (std::cin.eof() ? 0 : 1));
++        const bool ok{Handle({line.data(), len}, out)}; // a NUL in the line is not hex: an error
+         memory_cleanse(line.data(), line.size());
+         if (!ok) {
+             std::cout << "error" << std::endl;
+diff --git a/src/script/pqsig.cpp b/src/script/pqsig.cpp
+index 33caaf5..af84946 100644
+--- a/src/script/pqsig.cpp
++++ b/src/script/pqsig.cpp
+@@ -13,10 +13,10 @@
+ 
+ namespace {
+ // The last number is the validation weight. SLH-DSA is priced for its slowest signatures: a signer
+-// can choose one that takes about 1.5 times the usual time. A leaf with one check still fits.
++// can choose one that takes about 1.5 times the usual time. A leaf that needs one check and a Schnorr signature still fits.
+ constexpr PQSchemeInfo SCHEMES[] = {
+     {PQScheme::MLDSA44, "ML-DSA-44", 1312, 2560, 32, 2420, 1000},
+-    {PQScheme::SLHDSA_SHA2_128S, "SLH-DSA-SHA2-128s", 32, 64, 48, 7856, 7500},
++    {PQScheme::SLHDSA_SHA2_128S, "SLH-DSA-SHA2-128s", 32, 64, 48, 7856, 7300},
+ };
+ static_assert(MLDSA_PUBLICKEYBYTES(44) == 1312 && MLDSA_SECRETKEYBYTES(44) == 2560 && MLDSA_BYTES(44) == 2420);
+ static_assert(MAX_PQ_SCRIPT_ELEMENT_SIZE > 7856 + 1);
+diff --git a/src/test/p2mr_pq_tests.cpp b/src/test/p2mr_pq_tests.cpp
+index 38a3930..d47ad3e 100644
+--- a/src/test/p2mr_pq_tests.cpp
++++ b/src/test/p2mr_pq_tests.cpp
+@@ -31,6 +31,7 @@
+ #include <cstdlib>
+ #include <map>
+ #include <string>
++#include <tuple>
+ #include <vector>
+ 
+ namespace {
+@@ -429,6 +430,38 @@ BOOST_AUTO_TEST_CASE(pq_chain_script_cost_limits)
+         BOOST_CHECK_EQUAL(sp.Run(), SCRIPT_ERR_OK);
+         BOOST_CHECK_EQUAL(sp.Run(chain), n == 4 ? SCRIPT_ERR_OK : SCRIPT_ERR_TAPSCRIPT_VALIDATION_WEIGHT);
+     }
++    // The exact weight of each scheme: a budget equal to the cost passes, one less does not.
++    for (const auto& [scheme, n, cost] : {std::tuple{PQScheme::MLDSA44, 5, 1000 + 5 * 700}, std::tuple{PQScheme::SLHDSA_SHA2_128S, 2, 7300 + 2 * 700}}) {
++        PQKey pq(scheme);
++        CScript leaf;
++        leaf << OP_DROP << ToByteVector(XOnlyPubKey{ec.GetPubKey()});
++        for (int i = 0; i < n; ++i) leaf << OP_2DUP << OP_CHECKSIGVERIFY;
++        leaf << OP_2DROP << pq.pk << (scheme == PQScheme::MLDSA44 ? OP_CHECKMLSIG : OP_CHECKSLHSIG);
++        P2MRSpend sp(leaf);
++        Bytes ssig(64);
++        BOOST_REQUIRE(ec.SignSchnorr(P2MRSighash(sp.s, leaf, SIGHASH_DEFAULT, 0), ssig, nullptr, uint256{}));
++        const Bytes pqsig{pq.Sign(sp.Sighash(scheme))};
++        const auto budget = [&](size_t pad) {
++            sp.SetStack({pqsig, ssig, Bytes(pad, 1)});
++            return int64_t(GetSerializeSize(sp.s.tx.vin[0].scriptWitness.stack)) + VALIDATION_WEIGHT_OFFSET;
++        };
++        const int64_t pad{300 + cost - budget(300)};
++        BOOST_REQUIRE(pad > 253);
++        BOOST_REQUIRE_EQUAL(budget(pad), cost);
++        BOOST_CHECK_EQUAL(sp.Run(chain), SCRIPT_ERR_OK);
++        BOOST_REQUIRE_EQUAL(budget(pad - 1), cost - 1);
++        BOOST_CHECK_EQUAL(sp.Run(chain), SCRIPT_ERR_TAPSCRIPT_VALIDATION_WEIGHT);
++    }
++    // SLH-DSA with Schnorr must be spendable without padding, even in a tree of one leaf.
++    {
++        PQKey pq(PQScheme::SLHDSA_SHA2_128S);
++        const CScript leaf{CScript() << ToByteVector(XOnlyPubKey{ec.GetPubKey()}) << OP_CHECKSIGVERIFY << pq.pk << OP_CHECKSLHSIG};
++        P2MRSpend sp(leaf);
++        Bytes ssig(64);
++        BOOST_REQUIRE(ec.SignSchnorr(P2MRSighash(sp.s, leaf, SIGHASH_DEFAULT, 0), ssig, nullptr, uint256{}));
++        sp.SetStack({pq.Sign(sp.Sighash(PQScheme::SLHDSA_SHA2_128S)), ssig});
++        BOOST_CHECK_EQUAL(sp.Run(chain), SCRIPT_ERR_OK);
++    }
+ }
+ 
+ // elements > 520 bytes may not be duplicated or hashed in PQ leaves.
+-- 
+2.43.0
+

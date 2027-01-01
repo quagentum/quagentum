@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Tue, 15 Dec 2026 12:10:27 +0000
+Subject: [PATCH 04/46] Refuse bad RandomX options, check founding parameters
+ at startup
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/init.cpp               |  7 +++++--
+ src/kernel/chainparams.cpp | 11 +++++++++++
+ 2 files changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/src/init.cpp b/src/init.cpp
+index fa95e23..939b5cd 100644
+--- a/src/init.cpp
++++ b/src/init.cpp
+@@ -1108,8 +1108,11 @@ bool AppInitParameterInteraction(const ArgsManager& args)
+     if (args.GetBoolArg("-peerbloomfilters", DEFAULT_PEERBLOOMFILTERS))
+         g_local_services = ServiceFlags(g_local_services | NODE_BLOOM);
+ 
+-    rxpow::Configure(std::clamp<int64_t>(args.GetIntArg("-rxcaches", 2), 1, 16),
+-                     std::clamp<int64_t>(args.GetIntArg("-rxthreads", std::clamp(GetNumCores() / 2, 1, 4)), 1, 64));
++    const int64_t rx_caches{args.GetIntArg("-rxcaches", 2)};
++    const int64_t rx_threads{args.GetIntArg("-rxthreads", std::clamp(GetNumCores() / 2, 1, 4))};
++    if (rx_caches < 1 || rx_caches > 16) return InitError(Untranslated("-rxcaches must be between 1 and 16"));
++    if (rx_threads < 1 || rx_threads > 64) return InitError(Untranslated("-rxthreads must be between 1 and 64"));
++    rxpow::Configure(rx_caches, rx_threads);
+ 
+     const std::vector<std::string> test_options = args.GetArgs("-test");
+     if (!test_options.empty()) {
+diff --git a/src/kernel/chainparams.cpp b/src/kernel/chainparams.cpp
+index aa30f8a..c6c09e9 100644
+--- a/src/kernel/chainparams.cpp
++++ b/src/kernel/chainparams.cpp
+@@ -28,6 +28,7 @@
+ #include <cstring>
+ #include <iterator>
+ #include <map>
++#include <set>
+ #include <span>
+ #include <utility>
+ 
+@@ -726,6 +727,16 @@ public:
+         consensus.vFoundingOutputs = {{"001462e755bc93edf5b4cbbddd11f3e9319169afcdf3"_hex_v_u8, 500}};
+         consensus.nFoundingLastHeight = consensus.nSubsidyHalvingInterval - 1;
+ 
++        // ConnectBlock looks for one output per entry, so scripts must be distinct.
++        int total_bps{0};
++        std::set<std::vector<uint8_t>> scripts;
++        for (const auto& out : consensus.vFoundingOutputs) {
++            assert(out.bps > 0 && scripts.insert(out.script).second);
++            total_bps += out.bps;
++        }
++        assert(total_bps < 10000);
++        assert(consensus.nAsertHalfLife > 0 && consensus.nRxKeyInterval > consensus.nRxKeyLag && consensus.nRxKeyLag > 0);
++
+         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
+         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+-- 
+2.43.0
+

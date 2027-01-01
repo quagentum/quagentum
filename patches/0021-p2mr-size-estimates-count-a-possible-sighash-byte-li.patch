@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Fri, 18 Dec 2026 01:18:39 +0000
+Subject: [PATCH 21/46] p2mr: size estimates count a possible sighash byte;
+ listdescriptors says post-quantum addresses need exportpqseed
+
+Any party may choose a non-default sighash type (psbt.cpp), which adds a byte
+to each signature. The estimate now counts it, as the taproot descriptor
+counts 65 bytes, so fee estimates are never short. listdescriptors on a wallet
+with post-quantum addresses returned nothing about them; it now warns that
+they must be backed up with exportpqseed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/script/p2mr.cpp                 |  4 +++-
+ src/wallet/rpc/backup.cpp           | 11 ++++++++++-
+ src/wallet/test/pq_wallet_tests.cpp |  6 +++---
+ 3 files changed, 16 insertions(+), 5 deletions(-)
+
+diff --git a/src/script/p2mr.cpp b/src/script/p2mr.cpp
+index d13c25b..f5c9399 100644
+--- a/src/script/p2mr.cpp
++++ b/src/script/p2mr.cpp
+@@ -110,7 +110,9 @@ int64_t P2MRPolicy::MaxSatisfactionWeight(bool emergency) const
+         assert(leaf);
+         if (leaf->emergency != emergency) continue;
+         int64_t size{item(script.size()) + item(control.size())};
+-        for (const auto& check : leaf->checks) size += item(check.scheme ? GetPQSchemeInfo(*check.scheme).sig_size : 64);
++        // Every signature may carry a sighash byte when the type is not DEFAULT (one party may choose it, see
++        // psbt.cpp), so count it, as the taproot descriptor counts 65 bytes. The estimate must never be short.
++        for (const auto& check : leaf->checks) size += item((check.scheme ? GetPQSchemeInfo(*check.scheme).sig_size : 64) + 1);
+         ret = std::max(ret, size);
+     }
+     return ret;
+diff --git a/src/wallet/rpc/backup.cpp b/src/wallet/rpc/backup.cpp
+index 1f23b2f..285de1f 100644
+--- a/src/wallet/rpc/backup.cpp
++++ b/src/wallet/rpc/backup.cpp
+@@ -477,6 +477,10 @@ RPCHelpMan listdescriptors()
+         },
+         RPCResult{RPCResult::Type::OBJ, "", "", {
+             {RPCResult::Type::STR, "wallet_name", "Name of wallet this operation was performed on"},
++            {RPCResult::Type::ARR, "warnings", /*optional=*/true, "Things a backup of these descriptors leaves out",
++            {
++                {RPCResult::Type::STR, "", ""},
++            }},
+             {RPCResult::Type::ARR, "descriptors", "Array of descriptor objects (sorted by descriptor string representation)",
+             {
+                 {RPCResult::Type::OBJ, "", "", {
+@@ -524,9 +528,13 @@ RPCHelpMan listdescriptors()
+     };
+ 
+     std::vector<WalletDescInfo> wallet_descriptors;
++    UniValue warnings(UniValue::VARR);
+     for (const auto& spk_man : wallet->GetAllScriptPubKeyMans()) {
+         const auto desc_spk_man = dynamic_cast<DescriptorScriptPubKeyMan*>(spk_man);
+-        if (spk_man->ServesBothChains()) continue; // see exportpqseed
++        if (spk_man->ServesBothChains()) { // post-quantum addresses are not descriptors
++            warnings.push_back("This wallet has post-quantum addresses, which are not descriptors and are not listed here. Back them up with exportpqseed (or backupwallet).");
++            continue;
++        }
+         if (!desc_spk_man) {
+             throw JSONRPCError(RPC_WALLET_ERROR, "Unexpected ScriptPubKey manager type.");
+         }
+@@ -572,6 +580,7 @@ RPCHelpMan listdescriptors()
+     UniValue response(UniValue::VOBJ);
+     response.pushKV("wallet_name", wallet->GetName());
+     response.pushKV("descriptors", std::move(descriptors));
++    if (!warnings.empty()) response.pushKV("warnings", std::move(warnings));
+ 
+     return response;
+ },
+diff --git a/src/wallet/test/pq_wallet_tests.cpp b/src/wallet/test/pq_wallet_tests.cpp
+index f7889f6..0df1121 100644
+--- a/src/wallet/test/pq_wallet_tests.cpp
++++ b/src/wallet/test/pq_wallet_tests.cpp
+@@ -107,12 +107,12 @@ BOOST_AUTO_TEST_CASE(single_key)
+     owner.AddTo(keys);
+     const auto day{Sign(script, keys)};
+     BOOST_REQUIRE_EQUAL(day.size(), 4U);
+-    BOOST_CHECK_EQUAL(WitnessSize(day), policy.MaxSatisfactionWeight(false));
++    BOOST_CHECK_EQUAL(WitnessSize(day) + 2, policy.MaxSatisfactionWeight(false)); // two signatures, each may have a sighash byte
+     {
+         EmergencyPath on;
+         const auto night{Sign(script, keys)};
+         BOOST_REQUIRE_EQUAL(night.size(), 3U);
+-        BOOST_CHECK_EQUAL(WitnessSize(night), policy.MaxSatisfactionWeight(true));
++        BOOST_CHECK_EQUAL(WitnessSize(night) + 1, policy.MaxSatisfactionWeight(true)); // the emergency leaf has one SLH-DSA signature
+     }
+     // Both halves of the everyday leaf are needed.
+     keys.pq_seeds.erase(owner.pub.ml);
+@@ -141,7 +141,7 @@ BOOST_AUTO_TEST_CASE(escrow)
+             const auto before{Sign(script, keys, 499)}, after{Sign(script, keys, 500)};
+             BOOST_CHECK_EQUAL(!before.empty(), two);
+             BOOST_CHECK_EQUAL(!after.empty(), two || refund);
+-            if (two) BOOST_CHECK_EQUAL(WitnessSize(before), policy.MaxSatisfactionWeight(emergency));
++            if (two) BOOST_CHECK_EQUAL(WitnessSize(before) + (emergency ? 2 : 4), policy.MaxSatisfactionWeight(emergency));
+             BOOST_CHECK(WitnessSize(after) <= policy.MaxSatisfactionWeight(emergency));
+         }
+     }
+-- 
+2.43.0
+

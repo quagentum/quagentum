@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Thu, 17 Dec 2026 15:47:41 +0000
+Subject: [PATCH 19/46] psbt: the signature type that can spend now wins, not
+ the one with the most keys
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/psbt.cpp | 36 +++++++++++++++++++-----------------
+ 1 file changed, 19 insertions(+), 17 deletions(-)
+
+diff --git a/src/psbt.cpp b/src/psbt.cpp
+index 19aa739..8edf786 100644
+--- a/src/psbt.cpp
++++ b/src/psbt.cpp
+@@ -61,34 +61,36 @@ static void ResolveP2MR(PartiallySignedTransaction& merged, const PartiallySigne
+                 }
+             }
+         }
+-        // Only signatures of one type can be used together, and the sighash field says which. Take the type that the
+-        // most keys have validly signed with, so that a single party cannot make everyone else's signatures useless.
+-        std::map<int, std::set<std::vector<unsigned char>>> signers;
++        // Only signatures of one type can be used together, and the sighash field says which. Take the type that can
++        // spend the output now, so that a single party cannot make everyone else's signatures useless. How many keys
++        // signed proves nothing: one party may have several.
++        std::set<int> used, complete;
+         for (const auto& [_, script] : input.m_p2mr_leaves) {
+             const auto leaf{ParseP2MRLeaf(script)};
+             if (!leaf) continue;
+             const uint256 leaf_hash{ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, script)};
++            std::optional<int> type; // of every signature for this leaf so far
++            bool all{!leaf->checks.empty() && (!leaf->locktime || checker.CheckLockTime(CScriptNum{*leaf->locktime}))};
+             for (const auto& check : leaf->checks) {
+-                const auto count{[&](const auto& sigs, const auto& key) {
++                const auto look{[&](const auto& sigs, const auto& key) {
+                     const auto it{sigs.find(key)};
+-                    if (it == sigs.end() || !CheckP2MRSignature(checker, check, leaf_hash, it->second)) return;
++                    if (it == sigs.end() || !CheckP2MRSignature(checker, check, leaf_hash, it->second)) return false;
+                     // All schemes have signatures of even size, and one more byte if the type is not the default.
+-                    const int type{it->second.size() % 2 == 0 ? int{SIGHASH_DEFAULT} : int{it->second.back()}};
+-                    signers[type].emplace(check.pubkey.begin(), check.pubkey.end());
++                    const int its{it->second.size() % 2 == 0 ? int{SIGHASH_DEFAULT} : int{it->second.back()}};
++                    used.insert(its);
++                    const bool same{!type || *type == its};
++                    type = its;
++                    return same;
+                 }};
+-                if (check.scheme) count(input.m_pq_sigs, std::make_pair(check.pubkey, leaf_hash));
+-                else count(input.m_tap_script_sigs, std::make_pair(XOnlyPubKey{check.pubkey}, leaf_hash));
++                const bool ok{check.scheme ? look(input.m_pq_sigs, std::make_pair(check.pubkey, leaf_hash)) : look(input.m_tap_script_sigs, std::make_pair(XOnlyPubKey{check.pubkey}, leaf_hash))};
++                all = all && ok;
+             }
++            if (all) complete.insert(*type);
+         }
+-        if (!signers.empty()) {
++        if (const auto& from{complete.empty() ? used : complete}; !from.empty()) {
+             const int current{input.sighash_type.value_or(SIGHASH_DEFAULT)};
+-            int best{SIGHASH_DEFAULT}; // wins a tie, then the type the field already has
+-            if (signers[current].size() > signers[best].size()) best = current;
+-            for (const auto& [type, keys] : signers) {
+-                if (keys.size() > signers[best].size()) best = type;
+-            }
+-            if (best == SIGHASH_DEFAULT) input.sighash_type.reset();
+-            else if (best != current && (current != SIGHASH_DEFAULT || signers[best].size() > 1)) input.sighash_type = best;
++            if (from.contains(SIGHASH_DEFAULT)) input.sighash_type.reset();
++            else if (!from.contains(current) && (!complete.empty() || current != SIGHASH_DEFAULT)) input.sighash_type = *from.begin();
+         }
+         if (PSBTInputSigned(input) && !PSBTInputSignedAndVerified(merged, i, &txdata)) {
+             input.final_script_sig = theirs.final_script_sig;
+-- 
+2.43.0
+

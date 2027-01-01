@@ -1,0 +1,27 @@
+# 배포 묶음용 빌드 환경. 오래된 glibc(2.35)에서 빌드해야
+# Ubuntu 22.04·Debian 12 에서도 돈다. libstdc++·libgcc 는 정적 링크(-static-libstdc++ -static-libgcc).
+#
+# 재현 가능한 빌드: 누가 언제 이 파일로 이미지를 만들어도 같은 컴파일러·라이브러리가 들어오게 고정한다.
+#  - 베이스는 이름표(ubuntu:22.04)가 아니라 digest 로 — 이름표는 매주 다른 이미지를 가리킨다.
+#  - apt 는 snapshot.ubuntu.com 의 고정 시각 — 그 시각의 저장소 그대로라 «그날 최신판»이 섞이지 않는다.
+#    진위는 apt 의 저장소 서명(InRelease, ubuntu-keyring)과 패키지 해시로 검사한다. 베이스에는 CA 인증서가 없어
+#    1단계로 ca-certificates «하나만» https 인증서 검사 없이 받는다(서명·해시 검사는 그대로, 이 명령에만 붙인다).
+#    2단계에서 TLS·유효기간(Valid-Until) 검사를 모두 켠 채 나머지를 받는다(스냅샷 저장소도 유효기간 검사를 통과한다).
+#    ca-certificates 판도 잠금 파일에 있어 다른 것이 들어오면 대조에서 걸린다.
+#  - 실제 들어온 패키지 목록은 docker/release-toolchain.lock 과 같아야 한다(tools/build_release.sh 가 빌드 전에 대조).
+FROM ubuntu@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+ARG SNAPSHOT=20261220T070000Z
+RUN printf '%s\n' \
+      "deb https://snapshot.ubuntu.com/ubuntu/$SNAPSHOT jammy main universe" \
+      "deb https://snapshot.ubuntu.com/ubuntu/$SNAPSHOT jammy-updates main universe" \
+      "deb https://snapshot.ubuntu.com/ubuntu/$SNAPSHOT jammy-security main universe" > /etc/apt/sources.list \
+ && B='-o Acquire::https::Verify-Peer=false' \
+ && apt-get $B update && apt-get $B install -y --no-install-recommends ca-certificates \
+ && apt-get update && apt-get install -y --no-install-recommends \
+    build-essential gcc-12 g++-12 cmake ninja-build pkgconf python3 ccache git ca-certificates \
+    libevent-dev libboost-dev libsqlite3-dev patchelf \
+ && apt-get clean && find /var/lib/apt/lists -type f -delete
+# patchelf·strip·tar·gzip 도 이 이미지 것을 쓴다(tools/release.sh) — 만드는 컴퓨터의 도구 판에 묶음 해시가 좌우되지 않게.
+# 비트코인 코어 v31 최소 GCC 12.1(doc/dependencies.md). 22.04 기본은 11.4 라 공식 저장소의 gcc-12 를 쓴다.
+ENV CC=gcc-12 CXX=g++-12 CCACHE_DIR=/ccache CCACHE_MAXSIZE=2G
+WORKDIR /work

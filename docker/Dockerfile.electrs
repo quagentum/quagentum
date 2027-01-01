@@ -1,0 +1,5 @@
+# electrs 호환 시험용 빌드 환경. 공식 저장소 Dockerfile(v0.12.1)과 같은 바탕: 시스템 rocksdb 를 써서 rocksdb 를 따로 빌드하지 않는다.
+FROM debian:trixie-slim
+RUN apt-get update -qqy && apt-get install -qqy --no-install-recommends librocksdb-dev cargo build-essential libclang-dev ca-certificates && apt-get clean && find /var/lib/apt/lists -type f -delete
+ENV ROCKSDB_INCLUDE_DIR=/usr/include ROCKSDB_LIB_DIR=/usr/lib CARGO_HOME=/cargo
+RUN useradd -u 10777 -m lab

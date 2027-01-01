@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quagentum developers <noreply@quagentum.com>
+Date: Sun, 20 Dec 2026 07:37:17 +0000
+Subject: [PATCH 25/46] util_tests: the largest amount is now exactly 100M
+ coins
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/test/util_tests.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/test/util_tests.cpp b/src/test/util_tests.cpp
+index d8d70d5..6a55a7c 100644
+--- a/src/test/util_tests.cpp
++++ b/src/test/util_tests.cpp
+@@ -472,7 +472,8 @@ BOOST_AUTO_TEST_CASE(util_ParseMoney)
+     BOOST_CHECK_EQUAL(ParseMoney(" 0.00000001").value(), COIN/100000000);
+ 
+     // Parsing amount that cannot be represented should fail
+-    BOOST_CHECK(!ParseMoney("100000000.00"));
++    BOOST_CHECK_EQUAL(ParseMoney("100000000.00").value(), MAX_MONEY);
++    BOOST_CHECK(!ParseMoney("100000000.00000001"));
+     BOOST_CHECK(!ParseMoney("0.000000001"));
+ 
+     // Parsing empty string should fail
+-- 
+2.43.0
+

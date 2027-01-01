@@ -1,0 +1,7 @@
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential cmake ninja-build pkgconf python3 ccache git ca-certificates \
+    libevent-dev libboost-dev libsqlite3-dev python3-zmq \
+ && rm -rf /var/lib/apt/lists/*
+ENV CCACHE_DIR=/ccache CCACHE_MAXSIZE=2G
+WORKDIR /work

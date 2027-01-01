@@ -1,0 +1,16 @@
+# 사용자 서비스 시험 전용: systemd 가 PID 1 인 «사용자 PC» 흉내(우분투 24.04). 사용자 서비스 실제 등록·재시작·«재부팅»(컨테이너 재시작) 시험.
+# 고정 방식은 Dockerfile.release·win 과 같다(digest·snapshot, apt 서명 검사는 그대로).
+# 사용자는 이미지에 원래 있는 ubuntu(1000) 를 쓴다 — 계정을 새로 만들지 않는다.
+FROM ubuntu@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
+ENV DEBIAN_FRONTEND=noninteractive
+ARG SNAPSHOT=20261220T070000Z
+# apt: 1단계 ca-certificates 만 https 인증서 검사 없이(저장소 서명·해시 검사는 그대로) → 2단계 TLS·유효기간 검사를 켜고 나머지(Dockerfile.release 주석 참고)
+RUN printf '%s\n' "Types: deb" "URIs: https://snapshot.ubuntu.com/ubuntu/$SNAPSHOT" "Suites: noble noble-updates noble-security" \
+      "Components: main universe" "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg" > /etc/apt/sources.list.d/ubuntu.sources \
+ && B='-o Acquire::https::Verify-Peer=false' \
+ && apt-get $B update && apt-get $B install -y --no-install-recommends ca-certificates \
+ && apt-get update && apt-get install -y --no-install-recommends systemd systemd-sysv dbus dbus-user-session libpam-systemd procps util-linux python3 \
+ && apt-get clean && find /var/lib/apt/lists -type f -delete \
+ && for u in systemd-networkd systemd-resolved systemd-timesyncd getty@tty1 console-getty; do systemctl mask $u >/dev/null 2>&1 || true; done
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]
